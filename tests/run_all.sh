@@ -1,0 +1,15 @@
+#!/usr/bin/env bash
+# Reproducible entry point: unit tests, integration tests, full demo.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+
+echo "== unit tests =="
+python3 tests/test_units.py
+
+echo
+echo "== integration tests =="
+python3 tests/test_integration.py
+
+echo
+echo "== end-to-end demo =="
+python3 tests/demo.py

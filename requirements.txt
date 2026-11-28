@@ -1,0 +1,3 @@
+# Gateway runtime deps (the simulator and tests use the stdlib only).
+fastapi>=0.110
+uvicorn>=0.27
