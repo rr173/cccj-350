@@ -6,7 +6,7 @@
 | 组件 | 模块 | 端口默认 | 职责 |
 | --- | --- | --- | --- |
 | 上游模拟器 | `upstream_sim` | 8081 | 资源有固定长度和**强 ETag**，可原位换版；可注入截断/断连/换版故障 |
-| 素材网关 | `gateway` | 8080 | FastAPI + SQLite + 本地文件，缓存**真实字节**，按 ETag 隔离版本 |
+| 素材网关 | `gateway` | 8080 | FastAPI + SQLite + 本地文件，缓存**真实字节**，按 ETag 隔离版本；后台制作可离线下载的交接卷 |
 
 所有测试数据在运行时由两种不同花纹的确定性字节生成器产生
 （`src/upstream_sim/patterns.py`），仓库不提交大音频；资源可以远大于内存。
@@ -18,7 +18,7 @@
 ```bash
 pip install -r requirements.txt
 
-# 一键复跑：单元测试 + 集成测试 + 端到端演示
+# 一键复跑：单元测试 + 集成测试 + 交接卷测试 + 端到端演示
 bash tests/run_all.sh
 
 # 或手动起两个服务
@@ -27,8 +27,12 @@ PYTHONPATH=src python3 -m gateway --port 8080 --upstream-port 8081 \
     --db runtime/gw/cache.sqlite3 --blob-dir runtime/gw/blobs
 ```
 
+交接卷状态默认落在 `--db` 同目录的 `volumes.sqlite3` 与 `volumes/`；可用
+`--volume-db` / `--volume-dir` 指定，`--project-quota` 设置每个项目的默认
+成品留存额度（字节，默认 1 GiB，建项目后也可用 API 调整）。
+
 演示每次写入 `runtime/demo-<时间戳>/`，包含两个服务的日志、SQLite 库、
-缓存块文件，可直接检查。
+缓存块文件与成品文件，可直接检查。
 
 ## 上游模拟器接口
 
@@ -79,11 +83,73 @@ PYTHONPATH=src python3 -m gateway --port 8080 --upstream-port 8081 \
 6. **可识别的中断**：网关声明准确的 `Content-Length`，中途中断时连接提前
    结束，测试客户端会报告 `complete=False` 而不是拿到一份"正常"短响应。
 
+## 交接卷（后台制作 + 离线下载）
+
+一个**项目**可用任意多个具名的**卷**；每个卷名对外只暴露一个已发布
+**成品版本**。成品是提交清单里各片段（素材 ID + 预期强 ETag + 起始字节 +
+正整数长度）的原始字节按顺序拼接，重复片段照常计入。
+
+### HTTP 接口
+
+| 方法与路径 | 作用 |
+| --- | --- |
+| `POST /projects/{p}/volumes/{v}/productions` | 提交制作；返回作业。新受理 `202`，同键同内容重送 `200`（返回原作业） |
+| `GET  /projects/{p}/jobs/{id}` | 作业状态：`queued/running/done/failed/cancelled`、`persisted_bytes`（已持久保存的连续前缀）、`total_bytes`、`product_version` |
+| `POST /projects/{p}/jobs/{id}/cancel` | 取消未结束作业 |
+| `GET/HEAD /projects/{p}/volumes/{v}/download` | 下载当前已发布成品：准确 `Content-Length`、`X-Product-Version`、版本化 `ETag` |
+| `GET  /projects/{p}/volumes` | 列表 + 额度占用；`PUT /projects/{p}/quota {"quota":N}` 调整额度 |
+
+提交体：
+
+```json
+{"base_version": null, "request_key": "hr-42",
+ "items": [{"rid": "rec-a", "etag": "rec-a-v1-3", "start": 700000, "length": 2500000},
+           {"rid": "rec-b", "etag": "rec-b-v2-7", "start": 0, "length": 900000}]}
+```
+
+- **受理前**校验每个片段落在上游当前指定版本内：ETag 不符 → `412`，
+  越界 → `422`，基础版本不是当前已发布版本 → `409`，卷已有未结束作业 →
+  `409`，超出项目留存额度 → `409`。
+- `base_version` 首次留空；之后必须等于当前已发布版本，避免覆盖别人的新版本。
+- **请求键幂等**：同项目 + 同请求键 + 同内容始终返回原作业，即使它早已结束
+  或素材已换版；同键异内容 → `409`。幂等判定先于素材与状态检查。
+
+### 正确性保证
+
+1. **受理即占额度，并发不超额**：占用由实时状态推导——
+   有未结束作业的卷按 `max(旧成品长度, 待制长度)` 计，空闲卷按已发布长度计；
+   受理、取消、发布都在单个 `BEGIN IMMEDIATE` 事务内完成，因此不同卷的占用
+   正确相加，并发提交不能越过额度。额度限制的是留存成品与制作承诺，与临时
+   文件的物理大小无关。
+2. **后台制作、流式处理**：受理后立即返回作业 ID；worker 以 ≤1 MiB 的上游
+   读取向暂存文件追加，成品与下载都以 64 KiB 块流动，卷可远大于内存。
+3. **可恢复进度**：每完成一次读取（≤1 MiB）就 `fsync` 暂存文件再提交
+   `persisted_bytes`；报告过的前缀绝不会再向上游请求。崩溃只可能丢失"尚未
+   报告"的尾部，重启时截断丢弃。
+4. **崩溃自动续做**：重启扫描未结束作业，校验其落盘前缀后重新排队；
+   若全部正文已持久保存，发布**完全不依赖上游**。
+5. **原子发布、可中断**：完整成品先落盘并 `fsync`，再用一个事务切换卷的
+   已发布指针；版本号按卷单调递增，因为每卷同时只有一个未结束作业，发布
+   顺序必然与受理顺序一致。制作期间旧成品照常下载；失败/取消不影响旧卷；
+   取消与发布竞争时由同一数据库锁串行化，只有一个生效。
+6. **下载版本固定**：下载在选择版本时对成品行加租约，响应始终读取同一文件
+   句柄，即使同时换版也完整收到所选版本；新下载使用发布后的版本。退役成品
+   在最后一个租约释放后回收，失败/取消的半成品随作业清理。
+7. **明确失败**：源版本不再提供（`412`/`404`）、越界、协议错误或不可恢复
+   的读错都会让作业进入 `failed` 并释放预留；瞬时截断/断连会重试。旧卷成品
+   保持可下载。
+
+`POST/GET/DELETE /control/production-pause`、`/control/publish-pause` 是
+演示/测试专用的确定性暂停钩子（与原有 `/control/abort` 同类），用于在
+"已有持久前缀"或"全部字节就绪、尚未发布"处 `SIGKILL` 网关验证恢复语义。
+
 ## 目录
 
 ```
 src/upstream_sim/   上游模拟器（patterns.py 花纹 + server.py HTTP/故障）
 src/gateway/        ranges.py 语法/裁切, cache.py 持久化缓存,
-                    upstream.py 严格上游客户端, service.py 编排, app.py FastAPI
-tests/              test_units.py / test_integration.py / demo.py / 辅助库
+                    upstream.py 严格上游客户端, service.py 编排, app.py FastAPI,
+                    volumes.py 交接卷/后台制作/额度/租约, errors.py 共享错误
+tests/              test_units.py / test_integration.py / test_volumes.py /
+                    demo.py / 辅助库
 ```

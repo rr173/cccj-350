@@ -17,10 +17,20 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--upstream-port", type=int, default=8081)
     ap.add_argument("--db", default="runtime/gateway/cache.sqlite3")
     ap.add_argument("--blob-dir", default="runtime/gateway/blobs")
+    ap.add_argument("--volume-db", default=None,
+                    help="SQLite file for volumes/jobs (default: next to --db)")
+    ap.add_argument("--volume-dir", default=None,
+                    help="product/staging directory (default: next to --db)")
+    ap.add_argument("--project-quota", type=int, default=None,
+                    help="default retention quota per project in bytes "
+                         "(default 1 GiB)")
     args = ap.parse_args(argv)
 
     app = build_default_app(args.upstream_host, args.upstream_port,
-                            args.db, args.blob_dir)
+                            args.db, args.blob_dir,
+                            volume_db=args.volume_db,
+                            volume_dir=args.volume_dir,
+                            project_quota=args.project_quota)
     print(f"gateway on http://{args.host}:{args.port} -> "
           f"upstream {args.upstream_host}:{args.upstream_port} "
           f"(db {args.db}, blobs {args.blob_dir})", flush=True)

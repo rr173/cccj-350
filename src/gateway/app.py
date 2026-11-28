@@ -2,15 +2,54 @@
 
 from __future__ import annotations
 
+import os
+
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse, Response, StreamingResponse
+from starlette.concurrency import run_in_threadpool
 
 from .cache import ByteCache
-from .service import GatewayError, MidStreamAbort, Service
+from .errors import GatewayError, MidStreamAbort
+from .service import Service
 from .upstream import UpstreamClient
+from .volumes import Download, VolumeStore
+
+CHUNK = 64 * 1024
 
 
-def create_app(service: Service) -> FastAPI:
+def _stream_file(fh):
+    """Yield an open binary file in bounded chunks."""
+    while True:
+        chunk = fh.read(CHUNK)
+        if not chunk:
+            return
+        yield chunk
+
+
+class VolumeDownloadResponse(StreamingResponse):
+    """Streams a pinned product file and always releases its lease.
+
+    Starlette cancels the body iterator on client disconnect and does not
+    guarantee the generator's ``finally`` runs, so the response overrides
+    ``__call__`` and releases the lease in a real ``finally``.  The same
+    pinned file object is used for the whole response, so a concurrent
+    replacement can neither change the chosen version nor unlink its bytes.
+    """
+
+    def __init__(self, lease: Download, headers: dict[str, str]) -> None:
+        self._lease = lease
+        super().__init__(_stream_file(lease.fh), status_code=200,
+                         headers=headers,
+                         media_type="application/octet-stream")
+
+    async def __call__(self, scope, receive, send) -> None:
+        try:
+            await super().__call__(scope, receive, send)
+        finally:
+            self._lease.release()
+
+
+def create_app(service: Service, volumes: VolumeStore | None = None) -> FastAPI:
     app = FastAPI(title="HTTP material gateway", version="1.0")
     app.state.service = service
 
@@ -97,12 +136,122 @@ def create_app(service: Service) -> FastAPI:
         service.aborts.clear(rid)
         return {"armed": None}
 
+    # ------------------------------------------------------------------ volumes
+    # Project-scoped routes keep names and quotas isolated between projects.
+    if volumes is not None:
+        _register_volume_routes(app, volumes)
+
     return app
 
 
+def _register_volume_routes(app: FastAPI, store: VolumeStore) -> None:
+    @app.get("/projects/{project}/volumes")
+    async def list_volumes(project: str):
+        return await run_in_threadpool(store.project_info, project)
+
+    @app.put("/projects/{project}/quota")
+    async def set_quota(project: str, request: Request):
+        try:
+            payload = await request.json()
+        except Exception:
+            raise GatewayError(400, "request body must be JSON")
+        if not isinstance(payload, dict):
+            raise GatewayError(400, "request body must be a JSON object")
+        return await run_in_threadpool(
+            store.set_quota, project, payload.get("quota"))
+
+    @app.get("/projects/{project}/volumes/{name}")
+    async def volume_status(project: str, name: str):
+        info = await run_in_threadpool(store.volume_info, project, name)
+        return info.as_dict()
+
+    @app.post("/projects/{project}/volumes/{name}/productions",
+              status_code=202)
+    async def submit_production(project: str, name: str, request: Request):
+        try:
+            payload = await request.json()
+        except Exception:
+            raise GatewayError(400, "request body must be JSON")
+        if not isinstance(payload, dict):
+            raise GatewayError(400, "request body must be a JSON object")
+        job, created = await run_in_threadpool(
+            store.submit, project, name, payload.get("base_version"),
+            payload.get("request_key"), payload.get("items"))
+        # 202 for a newly accepted job, 200 for the original of a replay.
+        return JSONResponse(job.as_dict(), status_code=202 if created else 200)
+
+    @app.get("/projects/{project}/jobs/{job_id}")
+    async def job_status(project: str, job_id: str):
+        job = await run_in_threadpool(store.get_job, project, job_id)
+        return job.as_dict()
+
+    @app.post("/projects/{project}/jobs/{job_id}/cancel")
+    async def cancel_job(project: str, job_id: str):
+        job = await run_in_threadpool(store.cancel, project, job_id)
+        return job.as_dict()
+
+    @app.api_route("/projects/{project}/volumes/{name}/download",
+                   methods=["GET", "HEAD"])
+    async def download(project: str, name: str, request: Request):
+        lease: Download = await run_in_threadpool(
+            store.open_download, project, name)
+        product = lease.product
+        headers = {
+            "ETag": f'"{product.version}"',
+            "Content-Length": str(product.length),
+            "Accept-Ranges": "none",
+            "Content-Type": "application/octet-stream",
+            "X-Product-Version": str(product.version),
+        }
+        if request.method == "HEAD":
+            lease.close()
+            return Response(status_code=200, headers=headers)
+        return VolumeDownloadResponse(lease, headers)
+
+    # Test-only hooks: let the demo interrupt production/publication at a
+    # deterministic point.  Documented as test-only like /control/abort.
+    @app.post("/control/publish-pause")
+    async def arm_publish_pause():
+        store.publish_pause.arm()
+        return {"armed": True}
+
+    @app.get("/control/publish-pause")
+    async def publish_pause_state():
+        return {"reached": store.publish_pause.entered}
+
+    @app.delete("/control/publish-pause")
+    async def disarm_publish_pause():
+        store.publish_pause.disarm()
+        return {"armed": False}
+
+    @app.post("/control/production-pause")
+    async def arm_production_pause(payload: dict):
+        store.production_pause.arm(int(payload.get("after_bytes", 0)))
+        return {"armed": int(payload.get("after_bytes", 0))}
+
+    @app.get("/control/production-pause")
+    async def production_pause_state():
+        return {"reached": store.production_pause.entered,
+                "persisted": store.production_pause.persisted}
+
+    @app.delete("/control/production-pause")
+    async def disarm_production_pause():
+        store.production_pause.disarm()
+        return {"armed": None}
+
+
 def build_default_app(upstream_host: str, upstream_port: int,
-                      db_path: str, blob_dir: str) -> FastAPI:
+                      db_path: str, blob_dir: str,
+                      volume_db: str | None = None,
+                      volume_dir: str | None = None,
+                      project_quota: int | None = None) -> FastAPI:
     cache = ByteCache(db_path=db_path, blob_dir=blob_dir)
     upstream = UpstreamClient(upstream_host, upstream_port)
     service = Service(upstream, cache)
-    return create_app(service)
+    base = os.path.dirname(os.path.abspath(db_path))
+    volumes = VolumeStore(
+        db_path=volume_db or os.path.join(base, "volumes.sqlite3"),
+        data_dir=volume_dir or os.path.join(base, "volumes"),
+        upstream=upstream,
+        **({} if project_quota is None else {"default_quota": project_quota}))
+    return create_app(service, volumes)

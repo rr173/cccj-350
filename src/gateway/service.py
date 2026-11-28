@@ -28,6 +28,7 @@ import itertools
 from dataclasses import dataclass
 
 from .cache import ByteCache, Meta
+from .errors import GatewayError, MidStreamAbort
 from .ranges import (ClipResult, RangeSyntaxError, clip_intervals,
                      if_none_match_hit, if_range_allows, parse_range_header)
 from .upstream import (MAX_FETCH_SPAN, PreconditionFailed, ResourceMeta,
@@ -42,19 +43,6 @@ STREAM_CHUNK = 64 * 1024
 PER_REQUEST_BUDGET = 2 * STREAM_CHUNK
 GLOBAL_BODY_BUDGET = 4 * 1024 * 1024
 FETCH_ATTEMPTS = 3  # one initial + two retries for truncation/disconnect
-
-
-class GatewayError(Exception):
-    def __init__(self, status: int, message: str,
-                 extra_headers: dict[str, str] | None = None) -> None:
-        super().__init__(message)
-        self.status = status
-        self.message = message
-        self.extra_headers = extra_headers or {}
-
-
-class MidStreamAbort(Exception):
-    """Raised inside a response generator to prove interruption semantics."""
 
 
 @dataclass

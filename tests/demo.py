@@ -18,6 +18,10 @@ generates two differently patterned recordings at runtime, and verifies:
  8. interruption after headers: truncated transfer is detectable
  9. SIGKILL while writing: restart drops .part files, committed bytes survive
 10. per-read <= 1 MiB upstream; aggregate response buffers stay <= 4 MiB
+11. hand-over volumes: ordered/duplicate concatenation, exact download
+    length+version, request-key replay, base-version staleness, replacement,
+    mid-production SIGKILL resume without re-reading a durable prefix,
+    cancel/failure keeping the old cut, and per-project quota sharing.
 """
 
 from __future__ import annotations
@@ -148,12 +152,7 @@ def main() -> int:
     upstream, up_port = services.start_service(
         "upstream_sim", ["--state-dir", up_state],
         runtime, os.path.join(runtime, "upstream.log"))
-    gateway, gw_port = services.start_service(
-        "gateway",
-        ["--upstream-port", str(up_port),
-         "--db", os.path.join(gw_dir, "cache.sqlite3"),
-         "--blob-dir", os.path.join(gw_dir, "blobs")],
-        runtime, os.path.join(runtime, "gateway.log"))
+    gateway, gw_port = start_gateway(up_port, runtime, "gateway.log")
     try:
         httptest.wait_ready("127.0.0.1", up_port)
         httptest.wait_ready("127.0.0.1", gw_port)
@@ -173,6 +172,30 @@ def main() -> int:
         return 1
     print(f"{PASS} all checks passed; runtime kept at {runtime}")
     return 0
+
+
+def gateway_args(up_port: int, runtime: str) -> list[str]:
+    gw_dir = os.path.join(runtime, "gateway")
+    return ["--upstream-port", str(up_port),
+            "--db", os.path.join(gw_dir, "cache.sqlite3"),
+            "--blob-dir", os.path.join(gw_dir, "blobs"),
+            "--volume-db", os.path.join(gw_dir, "volumes.sqlite3"),
+            "--volume-dir", os.path.join(gw_dir, "volumes"),
+            "--project-quota", str(64 * 1024 * 1024)]
+
+
+def start_gateway(up_port: int, runtime: str, log_name: str):
+    return services.start_service(
+        "gateway", gateway_args(up_port, runtime),
+        runtime, os.path.join(runtime, log_name))
+
+
+def restart_gateway(gw_port: int, up_port: int, runtime: str, gateway):
+    """SIGKILL the gateway and bring a fresh one up on the same state."""
+    services.kill_hard(gateway)
+    new, new_port = start_gateway(up_port, runtime, "gateway-resume.log")
+    httptest.wait_ready("127.0.0.1", new_port)
+    return new, new_port
 
 
 def run_scenarios(up_port: int, gw_port: int, runtime: str,
@@ -544,12 +567,7 @@ def run_scenarios(up_port: int, gw_port: int, runtime: str,
     check("killed process left in-progress .part file(s) behind",
           len(leftover_parts) >= 1)
 
-    gateway2, gw_port2 = services.start_service(
-        "gateway",
-        ["--upstream-port", str(up_port),
-         "--db", os.path.join(runtime, "gateway", "cache.sqlite3"),
-         "--blob-dir", os.path.join(runtime, "gateway", "blobs")],
-        runtime, os.path.join(runtime, "gateway-restart.log"))
+    gateway2, gw_port2 = start_gateway(up_port, runtime, "gateway-restart.log")
     httptest.wait_ready("127.0.0.1", gw_port2)
     leftover_after = [f for f in os.listdir(blob_dir)
                       if f.endswith(".part")]
@@ -581,8 +599,277 @@ def run_scenarios(up_port: int, gw_port: int, runtime: str,
             print(f"  {os.path.relpath(p, ROOT)} "
                   f"({os.path.getsize(p)} bytes)")
 
+    section("hand-over volumes: produce, replace, interrupt and resume")
+    gateway2, gw_port2 = run_volume_scenarios(
+        up_port, gw_port2, runtime, gateway2)
+
     # The restarted gateway is the live process the caller must clean up.
     return gateway2, gw_port2
+
+
+# ------------------------------------------------------------------ volumes
+def gw_get_json(gw_port: int, path: str) -> dict:
+    r = httptest.get("127.0.0.1", gw_port, path)
+    assert r.status == 200, (r.status, r.body[:200])
+    return json.loads(r.body)
+
+
+def gw_post_json(gw_port: int, path: str, payload: dict):
+    return httptest.post_json("127.0.0.1", gw_port, path, payload)
+
+
+def gw_put_json(gw_port: int, path: str, payload: dict):
+    raw = json.dumps(payload).encode()
+    return httptest._request("127.0.0.1", gw_port, "PUT", path,
+                             {"Content-Type": "application/json",
+                              "Content-Length": str(len(raw))}, raw)
+
+
+def submit_volume(gw_port: int, project: str, volume: str,
+                  payload: dict) -> tuple[int, dict]:
+    r = gw_post_json(gw_port, f"/projects/{project}/volumes/{volume}"
+                             "/productions", payload)
+    return r.status, json.loads(r.body)
+
+
+def wait_volume_job(gw_port: int, project: str, job_id: str,
+                    timeout: float = 60.0) -> dict:
+    deadline = time.time() + timeout
+    body: dict = {}
+    while time.time() < deadline:
+        body = gw_get_json(gw_port, f"/projects/{project}/jobs/{job_id}")
+        if body["state"] not in ("queued", "running"):
+            return body
+        time.sleep(0.02)
+    raise RuntimeError(f"volume job {job_id} did not finish: {body}")
+
+
+def download_volume(gw_port: int, project: str, volume: str):
+    return httptest.get("127.0.0.1", gw_port,
+                        f"/projects/{project}/volumes/{volume}/download",
+                        read_limit=64 * 1024 * 1024)
+
+
+def run_volume_scenarios(up_port: int, gw_port: int, runtime: str,
+                         gateway) -> tuple:
+    rid = "handover-raw"
+    total_length = 6 * 1024 * 1024 + 321
+    v1 = up_post(up_port, f"/control/resources/{rid}",
+                 {"variant": VARIANTS[0], "length": total_length})
+    etag1 = v1["etag"]
+    print(f"  source {rid} etag={etag1} length={total_length}")
+
+    section("produce a two-clip volume and download exact concatenated bytes")
+    items = [
+        {"rid": rid, "etag": etag1, "start": 700_000, "length": 2_500_000},
+        {"rid": rid, "etag": etag1, "start": 100_000, "length": 900_000},
+        {"rid": rid, "etag": etag1, "start": 700_000, "length": 2_500_000},
+    ]
+    expected_len = sum(i["length"] for i in items)
+    status, job = submit_volume(gw_port, "edit-team", "unsigned", {
+        "base_version": None, "request_key": "handover-1", "items": items})
+    check("production accepted without waiting for bytes (202)", status == 202,
+          str(status))
+    check("client got a queryable job id", bool(job.get("job_id")))
+    done = wait_volume_job(gw_port, "edit-team", job["job_id"])
+    check("background job completed", done["state"] == "done", str(done))
+    check("reported durable bytes equal the exact product length",
+          done["persisted_bytes"] == expected_len == done["total_bytes"])
+    d = download_volume(gw_port, "edit-team", "unsigned")
+    expected = (render(VARIANTS[0], 700_000, 2_500_000)
+                + render(VARIANTS[0], 100_000, 900_000)
+                + render(VARIANTS[0], 700_000, 2_500_000))
+    check("download status 200 and exact Content-Length", d.status == 200 and
+          d.header("content-length") == str(expected_len), d.header(
+              "content-length") or "")
+    check("download returns the product version",
+          d.header("x-product-version") == "1")
+    check("download is a complete, correctly framed stream",
+          d.complete and len(d.body) == expected_len)
+    check("product bytes are the ordered raw concatenation (dupes included)",
+          d.body == expected)
+    replay_status, replay = submit_volume(gw_port, "edit-team", "unsigned", {
+        "base_version": None, "request_key": "handover-1", "items": items})
+    check("same request key + content returns the original job",
+          replay_status == 200 and replay["job_id"] == job["job_id"],
+          f"{replay_status} {replay.get('job_id')}")
+    conflict = gw_post_json(gw_port, "/projects/edit-team/volumes/unsigned"
+                                     "/productions",
+                            {"base_version": 1, "request_key": "handover-1",
+                             "items": items[:1]})
+    check("same request key with different content is a 409 conflict",
+          conflict.status == 409, str(conflict.status))
+    stale = gw_post_json(gw_port, "/projects/edit-team/volumes/unsigned"
+                                  "/productions",
+                         {"base_version": None, "request_key": "handover-2",
+                          "items": items})
+    check("submission against an outdated base version is rejected",
+          stale.status == 409, str(stale.status))
+
+    section("replace the volume; the old product stays downloadable")
+    v2 = up_post(up_port, f"/control/resources/{rid}",
+                 {"variant": VARIANTS[1], "length": total_length})
+    etag2 = v2["etag"]
+    status, job2 = submit_volume(gw_port, "edit-team", "unsigned", {
+        "base_version": 1, "request_key": "handover-3",
+        "items": [{"rid": rid, "etag": etag2, "start": 0,
+                   "length": 1_200_000}]})
+    check("replacement accepted (202)", status == 202, str(status))
+    done2 = wait_volume_job(gw_port, "edit-team", job2["job_id"])
+    check("replacement published as version 2",
+          done2["state"] == "done" and done2["product_version"] == 2)
+    d2 = download_volume(gw_port, "edit-team", "unsigned")
+    check("new downloads use the published version 2",
+          d2.header("x-product-version") == "2" and
+          d2.body == render(VARIANTS[1], 0, 1_200_000))
+    info = gw_get_json(gw_port, "/projects/edit-team/volumes")
+    check("retention now charges only the new product length",
+          info["occupied_bytes"] == 1_200_000, json.dumps(info))
+
+    section("interrupt production midway, restart, resume the exact prefix")
+    v3 = up_post(up_port, f"/control/resources/{rid}",
+                 {"variant": VARIANTS[0], "length": total_length})
+    etag3 = v3["etag"]
+    long_len = 5 * 1024 * 1024 + 77
+    gw_post_json(gw_port, "/control/production-pause",
+                 {"after_bytes": 3_300_000})
+    status, job3 = submit_volume(gw_port, "edit-team", "unsigned", {
+        "base_version": 2, "request_key": "handover-4",
+        "items": [{"rid": rid, "etag": etag3, "start": 0,
+                   "length": long_len}]})
+    check("long replacement accepted (202)", status == 202, str(status))
+    deadline = time.time() + 30
+    reached = {}
+    while time.time() < deadline:
+        reached = gw_get_json(gw_port, "/control/production-pause")
+        if reached["reached"]:
+            break
+        time.sleep(0.02)
+    state = gw_get_json(gw_port, f"/projects/edit-team/jobs/{job3['job_id']}")
+    check("job reports a durable prefix of at least one checkpoint",
+          reached.get("reached") and state["persisted_bytes"] >= 3_300_000,
+          json.dumps(state))
+    check("old product still downloadable while the job is running",
+          download_volume(gw_port, "edit-team", "unsigned")
+          .header("x-product-version") == "2")
+    before = {(e["range"][0], e["range"][1])
+              for e in up_fetches(up_port) if e["rid"] == rid}
+    persisted = state["persisted_bytes"]
+    services.kill_hard(gateway)
+    gateway, gw_port = restart_gateway(
+        gw_port, up_port, runtime, gateway)
+    resumed = wait_volume_job(gw_port, "edit-team", job3["job_id"])
+    check("accepted job resumes automatically after SIGKILL restart",
+          resumed["state"] == "done" and resumed["product_version"] == 3,
+          json.dumps(resumed))
+    after = {(e["range"][0], e["range"][1])
+             for e in up_fetches(up_port) if e["rid"] == rid}
+    new_reads = after - before
+    check("restart never re-requests a reported durable byte",
+          new_reads and min(s for s, _e in new_reads) >= persisted,
+          str(sorted(new_reads))[:200])
+    d3 = download_volume(gw_port, "edit-team", "unsigned")
+    check("resumed product downloads complete and byte-exact",
+          d3.complete and d3.header("content-length") == str(long_len) and
+          d3.body == render(VARIANTS[0], 0, long_len))
+
+    section("cancel, failure release the reservation and preserve the old cut")
+    gw_post_json(gw_port, "/control/production-pause", {"after_bytes": 1})
+    status, job4 = submit_volume(gw_port, "edit-team", "unsigned", {
+        "base_version": 3, "request_key": "handover-5",
+        "items": [{"rid": rid, "etag": etag3, "start": 0,
+                   "length": 3_000_000}]})
+    deadline = time.time() + 30
+    while time.time() < deadline:
+        if gw_get_json(gw_port, "/control/production-pause")["reached"]:
+            break
+        time.sleep(0.02)
+    cancelled = gw_post_json(
+        gw_port, f"/projects/edit-team/jobs/{job4['job_id']}/cancel", {})
+    check("running job cancels", cancelled.status == 200 and
+          json.loads(cancelled.body)["state"] == "cancelled",
+          str(cancelled.status))
+    httptest.delete("127.0.0.1", gw_port, "/control/production-pause")
+    info = gw_get_json(gw_port, "/projects/edit-team/volumes")
+    check("cancellation releases the reservation",
+          info["occupied_bytes"] == long_len, json.dumps(info))
+    check("cancelled replacement leaves version 3 published",
+          download_volume(gw_port, "edit-team", "unsigned")
+          .header("x-product-version") == "3")
+
+    gw_post_json(gw_port, "/control/production-pause", {"after_bytes": 1})
+    status, job5 = submit_volume(gw_port, "edit-team", "unsigned", {
+        "base_version": 3, "request_key": "handover-6",
+        "items": [{"rid": rid, "etag": etag3, "start": 0,
+                   "length": 2_000_000}]})
+    deadline = time.time() + 30
+    while time.time() < deadline:
+        if gw_get_json(gw_port, "/control/production-pause")["reached"]:
+            break
+        time.sleep(0.02)
+    # The next read of the old ETag gets a 412: the source was replaced.
+    up_post(up_port, f"/control/resources/{rid}",
+            {"variant": VARIANTS[1], "length": total_length})
+    httptest.delete("127.0.0.1", gw_port, "/control/production-pause")
+    failed = wait_volume_job(gw_port, "edit-team", job5["job_id"])
+    check("unrecoverable source loss fails the job explicitly",
+          failed["state"] == "failed" and failed["error"], json.dumps(failed))
+    info = gw_get_json(gw_port, "/projects/edit-team/volumes")
+    check("failed job releases its reservation, old product still charged",
+          info["occupied_bytes"] == long_len, json.dumps(info))
+    check("old product survives the failed replacement",
+          download_volume(gw_port, "edit-team", "unsigned")
+          .header("x-product-version") == "3")
+
+    section("quota: reserved at acceptance, shared across volumes")
+    # The failure above deliberately replaced the source; use its new version.
+    v4 = up_get(up_port, f"/control/resources/{rid}")
+    etag4 = v4["etag"]
+    # Project quota configurable per project; keep it below the sum we want to
+    # demonstrate so the rejection is meaningful.
+    quota_r = gw_put_json(gw_port, "/projects/edit-team/quota",
+                          {"quota": 9_000_000})
+    check("project retention quota can be configured",
+          quota_r.status == 200, quota_r.body[:200])
+    gw_post_json(gw_port, "/control/production-pause", {"after_bytes": 1})
+    status, job6 = submit_volume(gw_port, "edit-team", "second-cut", {
+        "base_version": None, "request_key": "quota-1",
+        "items": [{"rid": rid, "etag": etag4, "start": 0,
+                   "length": 3_000_000}]})
+    check("a second volume consumes project retention at acceptance",
+          status == 202, str(status))
+    deadline = time.time() + 30
+    while time.time() < deadline:
+        if gw_get_json(gw_port, "/control/production-pause")["reached"]:
+            break
+        time.sleep(0.02)
+    info = gw_get_json(gw_port, "/projects/edit-team/volumes")
+    check("occupied bytes sum published plus pending volumes",
+          info["occupied_bytes"] >= long_len + 3_000_000, json.dumps(info))
+    rejected = gw_post_json(gw_port, "/projects/edit-team/volumes/third-cut"
+                                    "/productions",
+                            {"base_version": None, "request_key": "quota-2",
+                             "items": [{"rid": rid, "etag": etag4,
+                                        "start": 0,
+                                        "length": 1_000_000}]})
+    check("submission beyond the project quota is rejected",
+          rejected.status == 409, str(rejected.status))
+    gw_post_json(gw_port, f"/projects/edit-team/jobs/{job6['job_id']}"
+                          "/cancel", {})
+    httptest.delete("127.0.0.1", gw_port, "/control/production-pause")
+
+    section("preview endpoint is unchanged")
+    r = gw_get(gw_port, rid, {"Range": "bytes=0-99"})
+    check("existing /audio preview still returns correct bytes",
+          r.status == 206 and r.body == render(VARIANTS[1], 0, 100))
+
+    section("runtime artifacts after volume scenarios")
+    for root, _dirs, files in os.walk(runtime):
+        for f in sorted(files):
+            p = os.path.join(root, f)
+            print(f"  {os.path.relpath(p, ROOT)} "
+                  f"({os.path.getsize(p)} bytes)")
+    return gateway, gw_port
 
 
 if __name__ == "__main__":

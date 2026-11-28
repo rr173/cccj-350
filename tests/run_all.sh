@@ -11,5 +11,9 @@ echo "== integration tests =="
 python3 tests/test_integration.py
 
 echo
+echo "== volume tests =="
+python3 tests/test_volumes.py
+
+echo
 echo "== end-to-end demo =="
 python3 tests/demo.py
