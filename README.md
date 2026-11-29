@@ -190,13 +190,54 @@ ETag**，且两个半开字节区间**实际共享至少一个字节**。首尾�
    `products.job_id` 回填到原始作业清单，因此同样受规则约束；重启恢复扫描时，
    清单命中生效规则的未结束作业直接进入 `recalled`，不会被重新排队。
 
+## 项目级交付包
+
+交接给**外部审片方**时，可以把同一项目的多个卷作为**一个交付包**一次性交付，
+避免审片方拿到的各卷来自不同时点。包有唯一名字，草稿阶段可增删项目内已有卷；
+封存后生成不可变清单，逐项固定卷名、成品版本与长度。
+
+### HTTP 接口
+
+| 方法与路径 | 作用 |
+| --- | --- |
+| `POST /projects/{p}/packages/{name}` | 用 `{"request_key","volumes":[...]}` 创建草稿；新建 `201`，同键同内容重送 `200`（返回原包），同键异内容 `409` |
+| `GET  /projects/{p}/packages` | 列出项目交付包及状态 |
+| `GET  /projects/{p}/packages/{name}` | 查看包（含草稿内容）；`?deliverer=ID` 时附带该交付方的领取进度 |
+| `POST /projects/{p}/packages/{name}/volumes` | 草稿增卷，body `{"volumes":[...]}` |
+| `DELETE /projects/{p}/packages/{name}/volumes/{v}` | 草稿移除一卷 |
+| `POST /projects/{p}/packages/{name}/seal` | 封存；只有每个卷都有当前已发布且未被召回的成品时才成功 |
+| `POST /projects/{p}/packages/{name}/claim` | 交付方领取，body `{"deliverer":"ID"}`；返回包状态与每卷固定版本 |
+| `GET  /projects/{p}/packages/{name}/deliveries?deliverer=ID` | 查询该交付方尚未完成 / 已完成的清单项 |
+| `GET/HEAD /projects/{p}/packages/{name}/items/{v}?deliverer=ID` | 按清单项下载固定版本成品；也接受 `X-Deliverer` 头 |
+
+### 正确性保证
+
+1. **封存清单不可变、版本固定**：封存把每一项钉在**当时的成品行**（`product_id`），
+   此后卷的普通换版、上游换版、退役与留存回收都不改变清单，也不会用当前版本
+   替代清单中的版本；包项下载始终读取清单固定的那一份字节。
+2. **领取幂等、一次领取一条记录**：每个（包、交付方、清单项）只有一条持久交付
+   记录。重复领取或重试只复用该记录并把 `attempts` 加一，绝不新建第二条。
+3. **只有完整传输才算已交付**：响应体逐块计数，只有把清单项的**全部**字节交给
+   HTTP 发送层、且期间未被召回打断，才把该记录置为 `completed`。客户端断开、
+   召回中断或服务端异常都只留下 **pending** 记录，重试可补完，但未完成的传输
+   绝不会被算作完成。
+4. **整包完成才 `completed`**：只有某个交付方把清单中的每一项都交付完成，包才
+   从 `sealed` 进入 `completed`；`deliveries` 接口分别给出未完成项与已完成项。
+5. **召回只影响命中项**：封存后若某卷被召回，包状态在 `recall.affected_volumes`
+   与 `recall.rule_ids` 指出受影响的卷和规则；受影响项拒绝发送新的正文（`409`
+   + `X-Recall-Rules`），在途传输立即中断，已完成的其他项保留记录。解除召回
+   不会把已中断的传输标为完成，也不会自动替换版本。
+6. **重启全部保持**：包、封存清单、固定版本、交付记录、召回状态都落在卷数据库；
+   重启时被清单固定的退役成品不会被回收，因此重启后审片方仍能取到同样的字节。
+   普通卷下载、未受影响的包项与 `/audio` 素材试听照常工作。
+
 ## 目录
 
 ```
 src/upstream_sim/   上游模拟器（patterns.py 花纹 + server.py HTTP/故障）
 src/gateway/        ranges.py 语法/裁切, cache.py 持久化缓存,
                     upstream.py 严格上游客户端, service.py 编排, app.py FastAPI,
-                    volumes.py 交接卷/后台制作/额度/租约/交付召回, errors.py 共享错误
+                    volumes.py 交接卷/后台制作/额度/租约/交付召回/交付包, errors.py 共享错误
 tests/              test_units.py / test_integration.py / test_volumes.py /
-                    test_recall.py / demo.py / 辅助库
+                    test_recall.py / test_packages.py / demo.py / 辅助库
 ```

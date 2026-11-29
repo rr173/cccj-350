@@ -12,9 +12,19 @@ from .cache import ByteCache
 from .errors import GatewayError, MidStreamAbort
 from .service import Service
 from .upstream import UpstreamClient
-from .volumes import Download, VolumeStore
+from .volumes import Download, PackageDownload, VolumeStore
 
 CHUNK = 64 * 1024
+
+
+async def _json_object(request: Request) -> dict:
+    try:
+        payload = await request.json()
+    except Exception:
+        raise GatewayError(400, "request body must be JSON")
+    if not isinstance(payload, dict):
+        raise GatewayError(400, "request body must be a JSON object")
+    return payload
 
 
 def _stream_recall_guarded(lease: Download):
@@ -43,6 +53,33 @@ def _stream_recall_guarded(lease: Download):
         yield chunk
 
 
+def _stream_package_item(lease: PackageDownload):
+    """Stream one pinned manifest item and mark it delivered only if whole.
+
+    Same live-recall guard as a volume download, but the generator counts the
+    bytes it actually handed to the HTTP layer.  ``delivery_completed`` is set
+    only when the entire pinned body was yielded and recall did not intervene;
+    a client disconnect or a recall hit leaves it false, so the durable
+    delivery record stays pending and a retry can still finish it.
+    """
+    store = lease.store
+    project = lease.project
+    items = lease.items
+    total = lease.product.length
+    while True:
+        if store.transfer_hits_recall(project, items):
+            return
+        chunk = lease.fh.read(CHUNK)
+        if not chunk:
+            if lease.sent == total:
+                lease.delivery_completed = True
+            return
+        if store.transfer_hits_recall(project, items):
+            return
+        lease.sent += len(chunk)
+        yield chunk
+
+
 class VolumeDownloadResponse(StreamingResponse):
     """Streams a pinned product file and always releases its lease.
 
@@ -65,6 +102,30 @@ class VolumeDownloadResponse(StreamingResponse):
             await super().__call__(scope, receive, send)
         finally:
             self._lease.release()
+
+
+class PackageItemDownloadResponse(StreamingResponse):
+    """Streams one pinned package item and settles its delivery record.
+
+    The delivery outcome is committed on every exit path, including client
+    disconnect and recall interruption, so an unfinished transfer is never
+    silently recorded as delivered.
+    """
+
+    def __init__(self, lease: PackageDownload, headers: dict[str, str]) -> None:
+        self._lease = lease
+        super().__init__(_stream_package_item(lease), status_code=200,
+                         headers=headers,
+                         media_type="application/octet-stream")
+
+    async def __call__(self, scope, receive, send) -> None:
+        try:
+            await super().__call__(scope, receive, send)
+        finally:
+            try:
+                self._lease.store.finish_package_download(self._lease)
+            finally:
+                self._lease.release()
 
 
 def create_app(service: Service, volumes: VolumeStore | None = None) -> FastAPI:
@@ -250,6 +311,74 @@ def _register_volume_routes(app: FastAPI, store: VolumeStore) -> None:
             lease.close()
             return Response(status_code=200, headers=headers)
         return VolumeDownloadResponse(lease, headers)
+
+    # ------------------------------------------------------- delivery packages
+    @app.post("/projects/{project}/packages/{name}")
+    async def create_package(project: str, name: str, request: Request):
+        payload = await _json_object(request)
+        view, created = await run_in_threadpool(
+            store.create_package, project, name, payload.get("request_key"),
+            payload.get("volumes", []))
+        return JSONResponse(view, status_code=201 if created else 200)
+
+    @app.get("/projects/{project}/packages")
+    async def list_packages(project: str):
+        return await run_in_threadpool(store.list_packages, project)
+
+    @app.get("/projects/{project}/packages/{name}")
+    async def package_status(project: str, name: str,
+                             deliverer: str | None = None):
+        return await run_in_threadpool(
+            store.get_package, project, name, deliverer)
+
+    @app.post("/projects/{project}/packages/{name}/volumes")
+    async def add_package_volumes(project: str, name: str, request: Request):
+        payload = await _json_object(request)
+        return await run_in_threadpool(
+            store.add_package_volumes, project, name, payload.get("volumes"))
+
+    @app.delete("/projects/{project}/packages/{name}/volumes/{volume}")
+    async def remove_package_volume(project: str, name: str, volume: str):
+        return await run_in_threadpool(
+            store.remove_package_volume, project, name, volume)
+
+    @app.post("/projects/{project}/packages/{name}/seal")
+    async def seal_package(project: str, name: str):
+        return await run_in_threadpool(store.seal_package, project, name)
+
+    @app.post("/projects/{project}/packages/{name}/claim", status_code=200)
+    async def claim_package(project: str, name: str, request: Request):
+        payload = await _json_object(request)
+        return await run_in_threadpool(
+            store.claim_package, project, name, payload.get("deliverer"))
+
+    @app.get("/projects/{project}/packages/{name}/deliveries")
+    async def package_deliveries(project: str, name: str, deliverer: str):
+        return await run_in_threadpool(
+            store.package_deliveries, project, name, deliverer)
+
+    @app.api_route("/projects/{project}/packages/{name}/items/{volume}",
+                   methods=["GET", "HEAD"])
+    async def package_item(project: str, name: str, volume: str,
+                           request: Request, deliverer: str | None = None):
+        deliverer = deliverer or request.headers.get("x-deliverer")
+        lease: PackageDownload = await run_in_threadpool(
+            store.open_package_item, project, name, volume, deliverer)
+        product = lease.product
+        headers = {
+            "ETag": f'"{product.version}"',
+            "Content-Length": str(product.length),
+            "Accept-Ranges": "none",
+            "Content-Type": "application/octet-stream",
+            "X-Product-Version": str(product.version),
+            "X-Package-Item": volume,
+            "X-Delivery-Id": lease.delivery.id,
+            "X-Delivery-State": lease.delivery.state,
+        }
+        if request.method == "HEAD":
+            lease.close()
+            return Response(status_code=200, headers=headers)
+        return PackageItemDownloadResponse(lease, headers)
 
     # Test-only hooks: let the demo interrupt production/publication at a
     # deterministic point.  Documented as test-only like /control/abort.

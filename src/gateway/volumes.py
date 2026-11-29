@@ -110,7 +110,61 @@ CREATE TABLE IF NOT EXISTS recall_rules (
 );
 CREATE INDEX IF NOT EXISTS idx_recall_project
     ON recall_rules(project, revoked_at);
+-- Project-level delivery packages: a named group of volumes handed to an
+-- external reviewer as one consistent set.  A draft references volumes by
+-- name; sealing pins each item to the product row that was current at that
+-- moment.  The pinned product must outlive later replacements, so package
+-- items keep a product_id even when the volume points at a newer version.
+CREATE TABLE IF NOT EXISTS delivery_packages (
+    id           TEXT PRIMARY KEY,
+    project      TEXT NOT NULL,
+    name         TEXT NOT NULL,
+    request_key  TEXT NOT NULL,
+    fingerprint  TEXT NOT NULL,
+    state        TEXT NOT NULL,          -- draft | sealed | completed
+    created_at   REAL NOT NULL,
+    sealed_at    REAL,
+    completed_at REAL,
+    UNIQUE (project, name),
+    UNIQUE (project, request_key)
+);
+CREATE TABLE IF NOT EXISTS delivery_package_items (
+    package_id      TEXT NOT NULL,
+    position        INTEGER NOT NULL,
+    volume          TEXT NOT NULL,
+    product_id      INTEGER,
+    product_version INTEGER,
+    length          INTEGER,
+    PRIMARY KEY (package_id, volume)
+);
+CREATE INDEX IF NOT EXISTS idx_dp_items_product
+    ON delivery_package_items(product_id);
+-- One durable delivery record per (package, deliverer, manifest item).
+-- Re-claiming or retrying an interrupted transfer reuses this row; only a
+-- transfer that reaches the end of the pinned body may mark it completed.
+CREATE TABLE IF NOT EXISTS package_deliveries (
+    id           TEXT PRIMARY KEY,
+    package_id   TEXT NOT NULL,
+    deliverer    TEXT NOT NULL,
+    volume       TEXT NOT NULL,
+    state        TEXT NOT NULL,          -- pending | completed
+    attempts     INTEGER NOT NULL DEFAULT 0,
+    bytes_sent   INTEGER NOT NULL DEFAULT 0,
+    delivered_at REAL,
+    created_at   REAL NOT NULL,
+    updated_at   REAL NOT NULL,
+    UNIQUE (package_id, deliverer, volume)
+);
+CREATE INDEX IF NOT EXISTS idx_pkg_deliveries
+    ON package_deliveries(package_id, deliverer);
 """
+
+PACKAGE_DRAFT = "draft"
+PACKAGE_SEALED = "sealed"
+PACKAGE_COMPLETED = "completed"
+PACKAGE_PINNED_STATES = (PACKAGE_SEALED, PACKAGE_COMPLETED)
+DELIVERY_PENDING = "pending"
+DELIVERY_COMPLETED = "completed"
 
 _JOB_COLS = ("id, project, name, base_version, request_key, fingerprint, "
              "items, total_bytes, status, persisted_bytes, result_version, "
@@ -389,6 +443,39 @@ def _fingerprint(project: str, volume: str, base_version: int | None,
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
 
+def _package_fingerprint(project: str, name: str, volumes: list[str]) -> str:
+    """Identity of the *creation request*.
+
+    Later add/remove operations deliberately do not change it: replaying the
+    original creation payload must always return the original package, just
+    like a production request key does.
+    """
+    canonical = json.dumps(
+        {"project": project, "package": name, "volumes": list(volumes)},
+        sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
+def parse_volume_list(payload: object) -> list[str]:
+    if not isinstance(payload, list):
+        raise GatewayError(400, "volumes must be a list")
+    names: list[str] = []
+    for index, entry in enumerate(payload):
+        name = safe_label(entry, f"volumes[{index}]")
+        if name in names:
+            raise GatewayError(400, f"duplicate volume {name!r}")
+        names.append(name)
+    return names
+
+
+def _check_request_key(request_key: object) -> str:
+    if (not isinstance(request_key, str) or not request_key
+            or len(request_key) > 256
+            or any(ord(c) < 32 for c in request_key)):
+        raise GatewayError(400, "request_key must be a short string")
+    return request_key
+
+
 @dataclass(frozen=True)
 class Job:
     id: str
@@ -479,6 +566,101 @@ class Download:
     fh: BinaryIO
     project: str
     items: tuple[Item, ...]
+    _released: bool = False
+
+    def close(self) -> None:
+        self.release()
+
+    def release(self) -> None:
+        if self._released:
+            return
+        self._released = True
+        try:
+            self.fh.close()
+        finally:
+            self.store.release(self.product.id)
+
+
+@dataclass(frozen=True)
+class PackageItem:
+    """One manifest line of a delivery package.
+
+    ``product_id`` is the durable pin: a sealed package always names the
+    product row that was published when it was sealed, never "the volume's
+    current version".  Draft items have no pin yet.
+    """
+
+    volume: str
+    position: int
+    product_id: int | None
+    product_version: int | None
+    length: int | None
+
+
+@dataclass(frozen=True)
+class DeliveryPackage:
+    id: str
+    project: str
+    name: str
+    request_key: str
+    fingerprint: str
+    state: str
+    created_at: float
+    sealed_at: float | None
+    completed_at: float | None
+
+    @property
+    def sealed(self) -> bool:
+        return self.state in PACKAGE_PINNED_STATES
+
+
+@dataclass(frozen=True)
+class DeliveryRecord:
+    """Durable delivery progress of one manifest item for one deliverer.
+
+    A record is created when a deliverer claims the package and is reused by
+    every retry, so an interrupted transfer leaves the *same* pending row
+    behind and can never turn into a second, independent completion.
+    """
+
+    id: str
+    package_id: str
+    deliverer: str
+    volume: str
+    state: str
+    attempts: int
+    bytes_sent: int
+    delivered_at: float | None
+    created_at: float
+    updated_at: float
+
+    @property
+    def completed(self) -> bool:
+        return self.state == DELIVERY_COMPLETED
+
+
+@dataclass
+class PackageDownload:
+    """A pinned manifest item leased for one delivery response.
+
+    ``sent`` counts body bytes actually handed to the HTTP layer, and
+    ``delivery_completed`` flips only after the *whole* pinned body was
+    yielded.  The response wrapper uses both to distinguish a finished
+    transfer from an interrupted retry.
+    """
+
+    store: "VolumeStore"
+    product: Product
+    fh: BinaryIO
+    project: str
+    items: tuple[Item, ...]
+    package_id: str
+    package_name: str
+    deliverer: str
+    volume: str
+    delivery: DeliveryRecord
+    sent: int = 0
+    delivery_completed: bool = False
     _released: bool = False
 
     def close(self) -> None:
@@ -808,15 +990,22 @@ class VolumeStore:
         resumed: list[str] = []
         with self._lock:
             # Products whose retirement committed but whose file removal did
-            # not are safe to drop: no response can be holding them here.
-            for (path,) in self._conn.execute(
-                    "SELECT path FROM products WHERE state!='published'"
+            # not are safe to drop -- *except* ones pinned by a sealed package
+            # manifest, whose fixed bytes outlive any volume replacement and
+            # must survive the restart.
+            for (path, product_id) in self._conn.execute(
+                    "SELECT path, id FROM products WHERE state!='published'"
             ).fetchall():
+                if self._product_pinned_locked(product_id):
+                    continue
                 try:
                     os.unlink(path)
                 except FileNotFoundError:
                     pass
-            self._conn.execute("DELETE FROM products WHERE state!='published'")
+            self._conn.execute(
+                "DELETE FROM products WHERE state!='published' AND id NOT IN "
+                "(SELECT product_id FROM delivery_package_items "
+                "WHERE product_id IS NOT NULL)")
             active = [self._job_from_row(row) for row in self._conn.execute(
                 f"SELECT {_JOB_COLS} FROM jobs "
                 "WHERE status IN ('queued','running')").fetchall()]
@@ -1432,6 +1621,11 @@ class VolumeStore:
             (product_id,)).fetchone()
         if row is None or row[1] == "published":
             return
+        if self._product_pinned_locked(product_id):
+            # A sealed package manifest references these exact bytes.  The
+            # volume may move on, but the pinned version must stay readable
+            # for as long as the package exists.
+            return
         self._conn.execute("DELETE FROM products WHERE id=?", (product_id,))
         try:
             os.unlink(row[0])
@@ -1443,6 +1637,562 @@ class VolumeStore:
         name = safe_label(name, "volume")
         with self._lock:
             return self._published_locked(project, name)
+
+    # ------------------------------------------------------- delivery packages
+    # A package is a named group of volumes handed to an external reviewer.
+    # Drafts reference volumes by name.  Sealing pins every item to the *product
+    # row* that was published at that instant; the pin is a durable database
+    # reference, so later replacements, retirements and reclamation of the
+    # volume's current version never change the manifest or the bytes an item
+    # serves.
+    @staticmethod
+    def _package_from_row(row: tuple) -> DeliveryPackage:
+        return DeliveryPackage(*row)
+
+    @staticmethod
+    def _delivery_from_row(row: tuple) -> DeliveryRecord:
+        return DeliveryRecord(*row)
+
+    def _package_locked(self, project: str, name: str) -> DeliveryPackage:
+        row = self._conn.execute(
+            "SELECT id, project, name, request_key, fingerprint, state, "
+            "created_at, sealed_at, completed_at FROM delivery_packages "
+            "WHERE project=? AND name=?", (project, name)).fetchone()
+        if row is None:
+            raise GatewayError(
+                404, f"unknown delivery package {name!r} in project {project!r}")
+        return self._package_from_row(row)
+
+    def _package_by_key_locked(self, project: str,
+                               request_key: str) -> DeliveryPackage | None:
+        row = self._conn.execute(
+            "SELECT id, project, name, request_key, fingerprint, state, "
+            "created_at, sealed_at, completed_at FROM delivery_packages "
+            "WHERE project=? AND request_key=?",
+            (project, request_key)).fetchone()
+        return self._package_from_row(row) if row else None
+
+    def _package_items_locked(self, package_id: str) -> list[PackageItem]:
+        rows = self._conn.execute(
+            "SELECT volume, position, product_id, product_version, length "
+            "FROM delivery_package_items WHERE package_id=? "
+            "ORDER BY position", (package_id,)).fetchall()
+        return [PackageItem(*row) for row in rows]
+
+    def _delivery_locked(self, package_id: str, deliverer: str,
+                         volume: str) -> DeliveryRecord | None:
+        row = self._conn.execute(
+            "SELECT id, package_id, deliverer, volume, state, attempts, "
+            "bytes_sent, delivered_at, created_at, updated_at "
+            "FROM package_deliveries WHERE package_id=? AND deliverer=? "
+            "AND volume=?", (package_id, deliverer, volume)).fetchone()
+        return self._delivery_from_row(row) if row else None
+
+    def _ensure_delivery_locked(self, package_id: str, deliverer: str,
+                                volume: str) -> DeliveryRecord:
+        """Get-or-create the one durable delivery record for this claim.
+
+        Both ``claim`` and an item download funnel through here, so retries and
+        repeated claims always reuse the same row (and therefore the same
+        record id) instead of minting a second one.
+        """
+        existing = self._delivery_locked(package_id, deliverer, volume)
+        if existing is not None:
+            return existing
+        now = time.time()
+        record_id = "dl-" + uuid.uuid4().hex
+        self._conn.execute(
+            "INSERT INTO package_deliveries(id, package_id, deliverer, volume, "
+            "state, attempts, bytes_sent, delivered_at, created_at, updated_at) "
+            "VALUES(?,?,?,?,?,0,0,NULL,?,?)",
+            (record_id, package_id, deliverer, volume, DELIVERY_PENDING,
+             now, now))
+        record = self._delivery_locked(package_id, deliverer, volume)
+        assert record is not None
+        return record
+
+    def _pinned_product_locked(self, product_id: int | None) -> Product | None:
+        if product_id is None:
+            return None
+        row = self._conn.execute(
+            f"SELECT {_PRODUCT_COLS} FROM products WHERE id=?",
+            (product_id,)).fetchone()
+        return self._product_from_row(row) if row else None
+
+    def _product_pinned_locked(self, product_id: int) -> bool:
+        return self._conn.execute(
+            "SELECT 1 FROM delivery_package_items WHERE product_id=? LIMIT 1",
+            (product_id,)).fetchone() is not None
+
+    def _item_recall_locked(self, project: str, item: PackageItem
+                            ) -> tuple[str, ...]:
+        if item.product_id is None:
+            return ()
+        product = self._pinned_product_locked(item.product_id)
+        if product is None:
+            return ()
+        return self._rule_ids(
+            self._hits_locked(project, self._product_items_locked(product)))
+
+    def _package_view_locked(self, package: DeliveryPackage,
+                             deliverer: str | None = None) -> dict:
+        items = self._package_items_locked(package.id)
+        out_items: list[dict] = []
+        affected: list[str] = []
+        affected_rules: list[str] = []
+        pending: list[str] = []
+        completed: list[str] = []
+        for item in items:
+            rule_ids = self._item_recall_locked(package.project, item)
+            if rule_ids:
+                affected.append(item.volume)
+                for rule_id in rule_ids:
+                    if rule_id not in affected_rules:
+                        affected_rules.append(rule_id)
+            if package.sealed:
+                version = item.product_version
+                length = item.length
+            else:
+                # A draft shows the *current* version of each member, which
+                # must be positive for sealing and is informative while
+                # editing; ``pinned`` stays false so the two are never
+                # confused.
+                published = self._published_locked(
+                    package.project, item.volume)
+                version = published.version if published else None
+                length = published.length if published else None
+            entry = {
+                "volume": item.volume,
+                "position": item.position,
+                "pinned": package.sealed,
+                "product_version": version,
+                "length": length,
+                "recall_rule_ids": list(rule_ids),
+                "delivery_blocked": bool(rule_ids),
+            }
+            if deliverer is not None and package.sealed:
+                record = self._delivery_locked(
+                    package.id, deliverer, item.volume)
+                entry["delivery"] = self._delivery_dict(record)
+                if record is not None and record.completed:
+                    completed.append(item.volume)
+                else:
+                    pending.append(item.volume)
+            out_items.append(entry)
+        view = {
+            "package": package.name,
+            "package_id": package.id,
+            "project": package.project,
+            "state": package.state,
+            "created_at": package.created_at,
+            "sealed_at": package.sealed_at,
+            "completed_at": package.completed_at,
+            "items": out_items,
+            "recall": {
+                "affected_volumes": affected,
+                "rule_ids": affected_rules,
+            },
+            "delivery_blocked": bool(affected),
+        }
+        if deliverer is not None:
+            view["deliverer"] = deliverer
+            view["pending_items"] = pending
+            view["completed_items"] = completed
+        return view
+
+    @staticmethod
+    def _delivery_dict(record: DeliveryRecord | None) -> dict | None:
+        if record is None:
+            return None
+        return {
+            "delivery_id": record.id,
+            "deliverer": record.deliverer,
+            "volume": record.volume,
+            "state": record.state,
+            "completed": record.completed,
+            "attempts": record.attempts,
+            "bytes_sent": record.bytes_sent,
+            "delivered_at": record.delivered_at,
+        }
+
+    def _seal_error_locked(self, project: str, volume: str,
+                           reason: str) -> GatewayError:
+        published = self._published_locked(project, volume)
+        if published is not None:
+            rule_ids = self._rule_ids(
+                self._hits_locked(project,
+                                  self._product_items_locked(published)))
+            if rule_ids:
+                return GatewayError(
+                    409,
+                    f"cannot seal package: volume {volume!r} is withheld by "
+                    f"delivery recall rule(s): {', '.join(rule_ids)}",
+                    extra_headers={"X-Recall-Rules": " ".join(rule_ids)})
+        return GatewayError(
+            409, f"cannot seal package: volume {volume!r} {reason}")
+
+    def create_package(self, project: str, name: object, request_key: object,
+                       volumes_payload: object) -> tuple[dict, bool]:
+        """Create a draft package.  Returns ``(view, created)``.
+
+        Idempotency is checked before anything else: the same project, request
+        key and creation content returns the original package (in whatever
+        state it has reached); a different content under the same key is a
+        conflict.  The package *name* is also unique within the project.
+        """
+        project = safe_label(project, "project")
+        name = safe_label(name, "package")
+        request_key = _check_request_key(request_key)
+        volumes = parse_volume_list(volumes_payload)
+        fingerprint = _package_fingerprint(project, name, volumes)
+        with self._lock:
+            self._begin()
+            try:
+                self._ensure_project_locked(project)
+                existing = self._package_by_key_locked(project, request_key)
+                if existing is not None:
+                    if existing.fingerprint != fingerprint:
+                        raise GatewayError(
+                            409, "request_key already used for a different "
+                                 "delivery package request")
+                    view = self._package_view_locked(existing)
+                    self._rollback()
+                    return view, False
+                if self._conn.execute(
+                        "SELECT 1 FROM delivery_packages WHERE project=? AND "
+                        "name=?", (project, name)).fetchone() is not None:
+                    raise GatewayError(
+                        409, f"delivery package {name!r} already exists")
+                for volume in volumes:
+                    self._require_volume_locked(project, volume)
+                now = time.time()
+                package_id = "dp-" + uuid.uuid4().hex
+                self._conn.execute(
+                    "INSERT INTO delivery_packages(id, project, name, "
+                    "request_key, fingerprint, state, created_at, sealed_at, "
+                    "completed_at) VALUES(?,?,?,?,?,?,?,NULL,NULL)",
+                    (package_id, project, name, request_key, fingerprint,
+                     PACKAGE_DRAFT, now))
+                for position, volume in enumerate(volumes):
+                    self._conn.execute(
+                        "INSERT INTO delivery_package_items(package_id, "
+                        "position, volume, product_id, product_version, length) "
+                        "VALUES(?,?,?,NULL,NULL,NULL)",
+                        (package_id, position, volume))
+                package = self._package_locked(project, name)
+                view = self._package_view_locked(package)
+                self._commit()
+                return view, True
+            except BaseException:
+                self._rollback()
+                raise
+
+    def _require_volume_locked(self, project: str, volume: str) -> None:
+        row = self._conn.execute(
+            "SELECT 1 FROM volumes WHERE project=? AND name=?",
+            (project, volume)).fetchone()
+        if row is None:
+            raise GatewayError(
+                404, f"unknown volume {volume!r} in project {project!r}")
+
+    def add_package_volumes(self, project: str, name: str,
+                            volumes_payload: object) -> dict:
+        project = safe_label(project, "project")
+        name = safe_label(name, "package")
+        volumes = parse_volume_list(volumes_payload)
+        with self._lock:
+            self._begin()
+            try:
+                package = self._package_locked(project, name)
+                if package.sealed:
+                    raise GatewayError(
+                        409, "a sealed delivery package is immutable")
+                existing = self._package_items_locked(package.id)
+                known = {item.volume: item for item in existing}
+                next_pos = max((item.position for item in existing),
+                               default=-1) + 1
+                for volume in volumes:
+                    self._require_volume_locked(project, volume)
+                    if volume in known:
+                        continue  # already a member; adding is idempotent
+                    self._conn.execute(
+                        "INSERT INTO delivery_package_items(package_id, "
+                        "position, volume, product_id, product_version, length) "
+                        "VALUES(?,?,?,NULL,NULL,NULL)",
+                        (package.id, next_pos, volume))
+                    next_pos += 1
+                view = self._package_view_locked(package)
+                self._commit()
+                return view
+            except BaseException:
+                self._rollback()
+                raise
+
+    def remove_package_volume(self, project: str, name: str,
+                              volume: str) -> dict:
+        project = safe_label(project, "project")
+        name = safe_label(name, "package")
+        volume = safe_label(volume, "volume")
+        with self._lock:
+            self._begin()
+            try:
+                package = self._package_locked(project, name)
+                if package.sealed:
+                    raise GatewayError(
+                        409, "a sealed delivery package is immutable")
+                cursor = self._conn.execute(
+                    "DELETE FROM delivery_package_items WHERE package_id=? "
+                    "AND volume=?", (package.id, volume))
+                if cursor.rowcount == 0:
+                    raise GatewayError(
+                        404, f"volume {volume!r} is not in the package")
+                view = self._package_view_locked(package)
+                self._commit()
+                return view
+            except BaseException:
+                self._rollback()
+                raise
+
+    def get_package(self, project: str, name: str,
+                    deliverer: str | None = None) -> dict:
+        project = safe_label(project, "project")
+        name = safe_label(name, "package")
+        if deliverer is not None:
+            deliverer = safe_label(deliverer, "deliverer")
+        with self._lock:
+            package = self._package_locked(project, name)
+            return self._package_view_locked(package, deliverer)
+
+    def list_packages(self, project: str) -> dict:
+        project = safe_label(project, "project")
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT id, project, name, request_key, fingerprint, state, "
+                "created_at, sealed_at, completed_at FROM delivery_packages "
+                "WHERE project=? ORDER BY created_at, name",
+                (project,)).fetchall()
+            return {"project": project,
+                    "packages": [self._package_view_locked(
+                        self._package_from_row(row)) for row in rows]}
+
+    def seal_package(self, project: str, name: str) -> dict:
+        """Pin every item to its currently published product.
+
+        Sealing requires *every* member volume to have a currently published
+        product whose recorded manifest is not withheld by an active recall
+        rule.  An already-sealed package is returned unchanged: the manifest
+        is immutable and is never re-pinned.
+        """
+        project = safe_label(project, "project")
+        name = safe_label(name, "package")
+        with self._lock:
+            self._begin()
+            try:
+                package = self._package_locked(project, name)
+                if package.sealed:
+                    view = self._package_view_locked(package)
+                    self._rollback()
+                    return view
+                items = self._package_items_locked(package.id)
+                if not items:
+                    raise GatewayError(
+                        409, "cannot seal an empty delivery package")
+                pins: list[tuple[PackageItem, Product]] = []
+                for item in items:
+                    published = self._published_locked(project, item.volume)
+                    if published is None:
+                        raise self._seal_error_locked(
+                            project, item.volume,
+                            "has no currently published product")
+                    if self._hits_locked(
+                            project, self._product_items_locked(published)):
+                        raise self._seal_error_locked(
+                            project, item.volume,
+                            "is not currently deliverable")
+                    pins.append((item, published))
+                now = time.time()
+                for item, published in pins:
+                    self._conn.execute(
+                        "UPDATE delivery_package_items SET product_id=?, "
+                        "product_version=?, length=? WHERE package_id=? AND "
+                        "volume=?",
+                        (published.id, published.version, published.length,
+                         package.id, item.volume))
+                self._conn.execute(
+                    "UPDATE delivery_packages SET state=?, sealed_at=? "
+                    "WHERE id=?", (PACKAGE_SEALED, now, package.id))
+                package = self._package_locked(project, name)
+                view = self._package_view_locked(package)
+                self._commit()
+                return view
+            except BaseException:
+                self._rollback()
+                raise
+
+    def claim_package(self, project: str, name: str,
+                      deliverer: object) -> dict:
+        """Register a deliverer against a sealed package's manifest.
+
+        Every manifest item gets exactly one durable delivery record per
+        deliverer; a repeated claim reuses it and only bumps its attempt
+        counter.  The response carries the package state and each item's
+        *fixed* product version.
+        """
+        project = safe_label(project, "project")
+        name = safe_label(name, "package")
+        deliverer = safe_label(deliverer, "deliverer")
+        with self._lock:
+            self._begin()
+            try:
+                package = self._package_locked(project, name)
+                if not package.sealed:
+                    raise GatewayError(
+                        409, "only a sealed delivery package can be claimed")
+                now = time.time()
+                for item in self._package_items_locked(package.id):
+                    record = self._ensure_delivery_locked(
+                        package.id, deliverer, item.volume)
+                    self._conn.execute(
+                        "UPDATE package_deliveries SET attempts=?, "
+                        "updated_at=? WHERE id=?",
+                        (record.attempts + 1, now, record.id))
+                view = self._package_view_locked(package, deliverer)
+                self._commit()
+                return view
+            except BaseException:
+                self._rollback()
+                raise
+
+    def package_deliveries(self, project: str, name: str,
+                           deliverer: object) -> dict:
+        project = safe_label(project, "project")
+        name = safe_label(name, "package")
+        deliverer = safe_label(deliverer, "deliverer")
+        with self._lock:
+            package = self._package_locked(project, name)
+            if not package.sealed:
+                raise GatewayError(
+                    409, "only a sealed delivery package has deliveries")
+            view = self._package_view_locked(package, deliverer)
+            return {
+                "package": package.name,
+                "package_id": package.id,
+                "project": project,
+                "state": package.state,
+                "deliverer": deliverer,
+                "pending_items": view["pending_items"],
+                "completed_items": view["completed_items"],
+                "items": [item for item in view["items"]
+                          if "delivery" in item],
+            }
+
+    def open_package_item(self, project: str, name: str, volume: str,
+                          deliverer: object) -> PackageDownload:
+        """Pin one manifest item of a sealed package for a delivery response.
+
+        The product is resolved from the *manifest pin*, never from the
+        volume's current version.  A recall rule hitting the pinned product
+        withholds the item before any lease is taken.
+        """
+        project = safe_label(project, "project")
+        name = safe_label(name, "package")
+        volume = safe_label(volume, "volume")
+        deliverer = safe_label(deliverer, "deliverer")
+        with self._lock:
+            package = self._package_locked(project, name)
+            if not package.sealed:
+                raise GatewayError(
+                    409, "only a sealed delivery package has a manifest")
+            item = next((i for i in self._package_items_locked(package.id)
+                         if i.volume == volume), None)
+            if item is None:
+                raise GatewayError(
+                    404, f"volume {volume!r} is not in package {name!r}")
+            rule_ids = self._item_recall_locked(project, item)
+            if rule_ids:
+                raise GatewayError(
+                    409,
+                    f"package item {volume!r} version "
+                    f"{item.product_version} is withheld by delivery recall "
+                    f"rule(s): {', '.join(rule_ids)}",
+                    extra_headers={"X-Recall-Rules": " ".join(rule_ids)})
+            product = self._pinned_product_locked(item.product_id)
+            if product is None or not os.path.isfile(product.path):
+                raise GatewayError(
+                    500, f"pinned product for package item {volume!r} is "
+                         "missing")
+            record = self._ensure_delivery_locked(
+                package.id, deliverer, volume)
+            fh = open(product.path, "rb")
+            self._leases[product.id] = self._leases.get(product.id, 0) + 1
+            items = self._product_items_locked(product)
+        return PackageDownload(self, product, fh, project, items,
+                               package.id, package.name, deliverer, volume,
+                               record)
+
+    def finish_package_download(self, lease: PackageDownload) -> DeliveryRecord:
+        """Record the outcome of one item transfer.
+
+        Completion is only ever granted when the whole pinned body was yielded
+        to the HTTP layer *and* recall did not cut it short.  Anything else --
+        client disconnect, recall interruption, server error -- leaves the same
+        record pending, so a retry can finish it but no interrupted transfer is
+        ever counted as delivered.
+        """
+        with self._lock:
+            record = self._conn.execute(
+                "SELECT id, package_id, deliverer, volume, state, attempts, "
+                "bytes_sent, delivered_at, created_at, updated_at "
+                "FROM package_deliveries WHERE id=?",
+                (lease.delivery.id,)).fetchone()
+            current = self._delivery_from_row(record)
+            now = time.time()
+            complete = (lease.delivery_completed
+                        and lease.sent == lease.product.length)
+            if complete and not current.completed:
+                self._conn.execute(
+                    "UPDATE package_deliveries SET state=?, bytes_sent=?, "
+                    "delivered_at=?, updated_at=? WHERE id=?",
+                    (DELIVERY_COMPLETED, lease.product.length, now, now,
+                     current.id))
+                self._refresh_completion_locked(current.package_id)
+            else:
+                self._conn.execute(
+                    "UPDATE package_deliveries SET bytes_sent=MAX(bytes_sent, "
+                    "?), updated_at=? WHERE id=?",
+                    (lease.sent, now, current.id))
+            row = self._conn.execute(
+                "SELECT id, package_id, deliverer, volume, state, attempts, "
+                "bytes_sent, delivered_at, created_at, updated_at "
+                "FROM package_deliveries WHERE id=?", (current.id,)).fetchone()
+            return self._delivery_from_row(row)
+
+    def _refresh_completion_locked(self, package_id: str) -> None:
+        """A package completes only when one deliverer has every item done."""
+        rows = self._conn.execute(
+            "SELECT state, sealed_at FROM delivery_packages WHERE id=?",
+            (package_id,)).fetchone()
+        if rows is None or rows[0] != PACKAGE_SEALED:
+            return
+        items = self._package_items_locked(package_id)
+        if not items:
+            return
+        needed = [item.volume for item in items]
+        deliverers = [row[0] for row in self._conn.execute(
+            "SELECT DISTINCT deliverer FROM package_deliveries "
+            "WHERE package_id=?", (package_id,)).fetchall()]
+        for deliverer in deliverers:
+            done = {row[0] for row in self._conn.execute(
+                "SELECT volume FROM package_deliveries WHERE package_id=? "
+                "AND deliverer=? AND state=?",
+                (package_id, deliverer, DELIVERY_COMPLETED)).fetchall()}
+            if all(volume in done for volume in needed):
+                self._conn.execute(
+                    "UPDATE delivery_packages SET state=?, completed_at=? "
+                    "WHERE id=? AND state=?",
+                    (PACKAGE_COMPLETED, time.time(), package_id,
+                     PACKAGE_SEALED))
+                return
 
     # ------------------------------------------------------------------ lifecycle
     def close(self) -> None:

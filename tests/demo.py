@@ -22,6 +22,10 @@ generates two differently patterned recordings at runtime, and verifies:
     length+version, request-key replay, base-version staleness, replacement,
     mid-production SIGKILL resume without re-reading a durable prefix,
     cancel/failure keeping the old cut, and per-project quota sharing.
+12. delivery packages: draft/idempotent creation, sealing pins versions, later
+    swaps don't change the manifest or the bytes, a partial transfer retries on
+    the same delivery record, recall withholds only hit items, and a SIGKILL
+    restart preserves packages, pins and delivery state.
 """
 
 from __future__ import annotations
@@ -607,6 +611,11 @@ def run_scenarios(up_port: int, gw_port: int, runtime: str,
     gateway2, gw_port2 = run_recall_scenarios(
         up_port, gw_port2, runtime, gateway2)
 
+    section("project delivery packages: seal, retry a partial transfer, "
+            "recall and restart")
+    gateway2, gw_port2 = run_package_scenarios(
+        up_port, gw_port2, runtime, gateway2)
+
     # The restarted gateway is the live process the caller must clean up.
     return gateway2, gw_port2
 
@@ -1032,6 +1041,329 @@ def run_recall_scenarios(up_port: int, gw_port: int, runtime: str,
     check("with all rules revoked the current version downloads cleanly",
           final_dl.status == 200 and final_dl.complete and
           final_dl.body == render(VARIANTS[0], clean_start, clean_len))
+    return gateway, gw_port
+
+
+# ------------------------------------------------------------------ packages
+def package_json(gw_port: int, path: str) -> dict:
+    return gw_get_json(gw_port, path)
+
+
+def create_package(gw_port: int, project: str, name: str,
+                   key: str, volumes: list[str]):
+    r = gw_post_json(gw_port, f"/projects/{project}/packages/{name}",
+                     {"request_key": key, "volumes": volumes})
+    return r.status, json.loads(r.body)
+
+
+def seal_package(gw_port: int, project: str, name: str):
+    r = gw_post_json(gw_port,
+                     f"/projects/{project}/packages/{name}/seal", {})
+    return r.status, json.loads(r.body)
+
+
+def claim_package(gw_port: int, project: str, name: str, deliverer: str):
+    r = gw_post_json(gw_port,
+                     f"/projects/{project}/packages/{name}/claim",
+                     {"deliverer": deliverer})
+    return r.status, json.loads(r.body)
+
+
+def package_item(gw_port: int, project: str, name: str, volume: str,
+                 deliverer: str, read_limit: int | None = None):
+    return httptest.get(
+        "127.0.0.1", gw_port,
+        f"/projects/{project}/packages/{name}/items/{volume}"
+        f"?deliverer={deliverer}", read_limit=read_limit)
+
+
+def package_item_interrupted(gw_port: int, project: str, name: str,
+                             volume: str, deliverer: str,
+                             keep: int = 200_000) -> int:
+    """Read a prefix of a large item, then reset the connection (RST).
+
+    Returns the number of body bytes received.  The RST makes the short read a
+    real interruption: the server cannot mistake it for a clean end.
+    """
+    import socket
+    sock = socket.create_connection(("127.0.0.1", gw_port), timeout=20)
+    try:
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER,
+                        b"\x01\x00\x00\x00\x00\x00\x00\x00")
+        sock.sendall(
+            (f"GET /projects/{project}/packages/{name}/items/{volume}"
+             f"?deliverer={deliverer} HTTP/1.1\r\nHost: 127.0.0.1\r\n"
+             "Connection: close\r\n\r\n").encode())
+        received = b""
+        while received.count(b"\r\n\r\n") == 0 or \
+                len(received.split(b"\r\n\r\n", 1)[1]) < keep:
+            chunk = sock.recv(65536)
+            if not chunk:
+                break
+            received += chunk
+    finally:
+        sock.close()
+    return len(received.split(b"\r\n\r\n", 1)[1])
+
+
+def package_deliveries(gw_port: int, project: str, name: str,
+                       deliverer: str) -> dict:
+    return package_json(
+        gw_port,
+        f"/projects/{project}/packages/{name}/deliveries?deliverer="
+        f"{deliverer}")
+
+
+def run_package_scenarios(up_port: int, gw_port: int, runtime: str,
+                          gateway) -> tuple:
+    """Show what an external reviewer receives for one grouped hand-over."""
+    import socket
+
+    project = "pkg-demo"
+    a_rid, b_rid = "pkg-raw-a", "pkg-raw-b"
+    a_len = 7 * 1024 * 1024
+    a_cut = 6 * 1024 * 1024
+    b_len = 2 * 1024 * 1024
+    v1 = up_post(up_port, f"/control/resources/{a_rid}",
+                 {"variant": VARIANTS[0], "length": a_len})
+    v2 = up_post(up_port, f"/control/resources/{b_rid}",
+                 {"variant": VARIANTS[1], "length": b_len})
+    print(f"  sources {a_rid} etag={v1['etag']} length={a_len}, "
+          f"{b_rid} etag={v2['etag']} length={b_len}")
+
+    section("publish two volumes, then group them in one sealed package")
+    status, job_a = submit_volume(gw_port, project, "act-one", {
+        "base_version": None, "request_key": "pk-vol-a",
+        "items": [{"rid": a_rid, "etag": v1["etag"], "start": 100_000,
+                   "length": a_cut}]})
+    check("first volume production accepted", status == 202, str(status))
+    wait_volume_job(gw_port, project, job_a["job_id"])
+    status, job_b = submit_volume(gw_port, project, "act-two", {
+        "base_version": None, "request_key": "pk-vol-b",
+        "items": [{"rid": b_rid, "etag": v2["etag"], "start": 0,
+                   "length": 400_000}]})
+    check("second volume production accepted", status == 202, str(status))
+    wait_volume_job(gw_port, project, job_b["job_id"])
+
+    status, draft = create_package(
+        gw_port, project, "handover", "pkg-create-1", ["act-one"])
+    check("draft package created with a unique request key (201)",
+          status == 201 and draft["state"] == "draft", str(status))
+    add = gw_post_json(gw_port, f"/projects/{project}/packages/handover"
+                                "/volumes",
+                       {"volumes": ["act-two"]})
+    check("a second volume can be added to the draft",
+          add.status == 200 and
+          [i["volume"] for i in json.loads(add.body)["items"]] ==
+          ["act-one", "act-two"], add.body[:200])
+    replay_status, replay = create_package(
+        gw_port, project, "handover", "pkg-create-1", ["act-one"])
+    check("same request key + same creation content returns the original "
+          "package", replay_status == 200 and
+          replay["package_id"] == draft["package_id"], str(replay_status))
+    conflict = gw_post_json(
+        gw_port, f"/projects/{project}/packages/handover",
+        {"request_key": "pkg-create-1", "volumes": []})
+    check("same request key with different content conflicts (409)",
+          conflict.status == 409, str(conflict.status))
+    status, sealed = seal_package(gw_port, project, "handover")
+    check("sealing pins each member to its current product version",
+          status == 200 and sealed["state"] == "sealed" and
+          [(i["volume"], i["product_version"]) for i in sealed["items"]] ==
+          [("act-one", 1), ("act-two", 1)], sealed.get("state") or "")
+    manifest_before = sealed["items"]
+
+    section("replace the volumes after sealing: the manifest and bytes stay "
+            "fixed")
+    v1b = up_post(up_port, f"/control/resources/{a_rid}",
+                  {"variant": VARIANTS[1], "length": a_len})
+    status, rep_a = submit_volume(gw_port, project, "act-one", {
+        "base_version": 1, "request_key": "pk-rep-a",
+        "items": [{"rid": a_rid, "etag": v1b["etag"], "start": 0,
+                   "length": 111_111}]})
+    check("volume one replaced (202)", status == 202, str(status))
+    wait_volume_job(gw_port, project, rep_a["job_id"])
+    v2b = up_post(up_port, f"/control/resources/{b_rid}",
+                  {"variant": VARIANTS[0], "length": b_len})
+    status, rep_b = submit_volume(gw_port, project, "act-two", {
+        "base_version": 1, "request_key": "pk-rep-b",
+        "items": [{"rid": b_rid, "etag": v2b["etag"], "start": 0,
+                   "length": 222_222}]})
+    check("volume two replaced (202)", status == 202, str(status))
+    wait_volume_job(gw_port, project, rep_b["job_id"])
+    view = package_json(gw_port, f"/projects/{project}/packages/handover")
+    check("the sealed manifest is unchanged by later version swaps",
+          view["items"] == manifest_before, json.dumps(view["items"])[:300])
+    ordinary = download_volume(gw_port, project, "act-one")
+    check("the ordinary volume download follows the replacement (version 2)",
+          ordinary.header("x-product-version") == "2" and
+          ordinary.body == render(VARIANTS[1], 0, 111_111))
+
+    section("reviewer claim: fixed versions, a partial transfer, then retry")
+    status, claim = claim_package(gw_port, project, "handover", "reviewer-7")
+    check("a sealed package can be claimed by a deliverer",
+          status == 200 and claim["deliverer"] == "reviewer-7", str(status))
+    check("claim reports each item's fixed product version",
+          [(i["volume"], i["product_version"]) for i in claim["items"]] ==
+          [("act-one", 1), ("act-two", 1)])
+    got = package_item_interrupted(gw_port, project, "handover", "act-one",
+                                  "reviewer-7", keep=200_000)
+    check("a transfer that is interrupted delivers only a prefix",
+          got >= 200_000 and got < a_cut, f"{got} of {a_cut}")
+    status = package_deliveries(gw_port, project, "handover", "reviewer-7")
+    row = next(i for i in status["items"] if i["volume"] == "act-one")
+    check("an interrupted transfer is NOT recorded as delivered",
+          not row["delivery"]["completed"], json.dumps(row["delivery"]))
+    check("the item stays pending and the package is not complete",
+          status["completed_items"] == [] and
+          status["pending_items"] == ["act-one", "act-two"])
+    first_id = row["delivery"]["delivery_id"]
+    retry = package_item(gw_port, project, "handover", "act-one",
+                         "reviewer-7", read_limit=16 * 1024 * 1024)
+    check("retrying the same item completes with its fixed version 1 bytes",
+          retry.complete and len(retry.body) == a_cut and
+          retry.header("x-product-version") == "1" and
+          retry.body == render(VARIANTS[0], 100_000, a_cut))
+    check("retry reuses the same delivery record",
+          retry.header("x-delivery-id") == first_id)
+    second = package_item(gw_port, project, "handover", "act-two",
+                          "reviewer-7", read_limit=8 * 1024 * 1024)
+    check("the second item serves pinned version 1 bytes",
+          second.complete and
+          second.body == render(VARIANTS[1], 0, 400_000))
+    done = package_json(gw_port, f"/projects/{project}/packages/handover")
+    check("the package becomes completed only after every item is delivered",
+          done["state"] == "completed", done["state"])
+
+    section("recall after sealing: affected item withheld, clean item kept")
+    recall_project = "pkg-demo-recall"
+    r1 = up_post(up_port, f"/control/resources/{a_rid}",
+                 {"variant": VARIANTS[0], "length": a_len})
+    status, job = submit_volume(gw_port, recall_project, "hit", {
+        "base_version": None, "request_key": "pkr-1",
+        "items": [{"rid": a_rid, "etag": r1["etag"], "start": 12_345,
+                   "length": 700_000}]})
+    wait_volume_job(gw_port, recall_project, job["job_id"])
+    status, job2 = submit_volume(gw_port, recall_project, "clean", {
+        "base_version": None, "request_key": "pkr-2",
+        "items": [{"rid": b_rid, "etag": v2b["etag"], "start": 0,
+                   "length": 300_000}]})
+    wait_volume_job(gw_port, recall_project, job2["job_id"])
+    create_package(gw_port, recall_project, "review-set", "pkr-pkg",
+                   ["hit", "clean"])
+    seal_package(gw_port, recall_project, "review-set")
+    claim_package(gw_port, recall_project, "review-set", "reviewer-9")
+    clean_dl = package_item(gw_port, recall_project, "review-set", "clean",
+                            "reviewer-9", read_limit=8 * 1024 * 1024)
+    check("the clean item delivers fully before the recall",
+          clean_dl.complete and clean_dl.body ==
+          render(VARIANTS[0], 0, 300_000))
+    # Start the hit item, take a prefix, then register the rule mid-transfer.
+    sock = socket.create_connection(("127.0.0.1", gw_port), timeout=20)
+    body = b""
+    head = b""
+    try:
+        sock.sendall(
+            (f"GET /projects/{recall_project}/packages/review-set/items/hit"
+             "?deliverer=reviewer-9 HTTP/1.1\r\nHost: 127.0.0.1\r\n"
+             "Connection: close\r\n\r\n").encode())
+        received = b""
+        while b"\r\n\r\n" not in received:
+            received += sock.recv(4096)
+        head, _, body = received.partition(b"\r\n\r\n")
+        while len(body) < 100_000:
+            chunk = sock.recv(65536)
+            assert chunk, "socket ended before the reading prefix"
+            body += chunk
+        rr = gw_post_json(
+            gw_port, f"/projects/{recall_project}/recall-rules",
+            {"rid": a_rid, "etag": r1["etag"], "start": 400_000,
+             "length": 50})
+        rule_id = json.loads(rr.body)["rule_id"]
+        declared = next(int(line.split(b":")[1]) for line in head.split(b"\r\n")
+                        if line.lower().startswith(b"content-length:"))
+        while True:
+            chunk = sock.recv(1 << 20)
+            if not chunk:
+                break
+            body += chunk
+        check("recall interrupts the in-flight package item mid-body",
+              len(body) < declared, f"{len(body)} < {declared}")
+    finally:
+        sock.close()
+    view = package_json(gw_port, f"/projects/{recall_project}/packages"
+                                 "/review-set?deliverer=reviewer-9")
+    check("package status names the affected volume and the recall rule",
+          view["recall"]["affected_volumes"] == ["hit"] and
+          view["recall"]["rule_ids"] == [rule_id], json.dumps(view["recall"]))
+    status = package_deliveries(gw_port, recall_project, "review-set",
+                                "reviewer-9")
+    hit_row = next(i for i in status["items"] if i["volume"] == "hit")
+    check("the interrupted item is not counted as delivered",
+          not hit_row["delivery"]["completed"], json.dumps(hit_row["delivery"]))
+    check("the already-delivered clean item keeps its record",
+          status["completed_items"] == ["clean"])
+    blocked = package_item(gw_port, recall_project, "review-set", "hit",
+                           "reviewer-9")
+    check("the affected item refuses to send new body bytes (409)",
+          blocked.status == 409, str(blocked.status))
+    check("the refusal names the recall rule",
+          blocked.header("x-recall-rules") == rule_id)
+    unaffected = package_item(gw_port, recall_project, "review-set", "clean",
+                              "reviewer-9", read_limit=8 * 1024 * 1024)
+    check("the unaffected item still streams its pinned bytes",
+          unaffected.complete and unaffected.body ==
+          render(VARIANTS[0], 0, 300_000))
+    # Revocation must not complete the interrupted item.
+    httptest.delete("127.0.0.1", gw_port,
+                    f"/projects/{recall_project}/recall-rules/{rule_id}")
+    status = package_deliveries(gw_port, recall_project, "review-set",
+                                "reviewer-9")
+    hit_row = next(i for i in status["items"] if i["volume"] == "hit")
+    check("revoking the rule does not mark the interrupted transfer complete",
+          not hit_row["delivery"]["completed"] and
+          status["completed_items"] == ["clean"])
+
+    section("SIGKILL restart: packages, pins and delivery records persist")
+    before = package_json(gw_port,
+                          f"/projects/{recall_project}/packages/review-set"
+                          "?deliverer=reviewer-9")
+    services.kill_hard(gateway)
+    gateway, gw_port = restart_gateway(gw_port, up_port, runtime, gateway)
+    after = package_json(gw_port,
+                         f"/projects/{recall_project}/packages/review-set"
+                         "?deliverer=reviewer-9")
+    check("the sealed manifest survives the restart unchanged",
+          after["items"] == before["items"] and after["state"] == "sealed",
+          json.dumps(after["state"]))
+    check("delivery records survive the restart",
+          after["completed_items"] == ["clean"] and
+          after["pending_items"] == ["hit"])
+    status = package_deliveries(gw_port, recall_project, "review-set",
+                                "reviewer-9")
+    hit_row = next(i for i in status["items"] if i["volume"] == "hit")
+    check("the interrupted item is still pending after the restart",
+          not hit_row["delivery"]["completed"])
+    final_hit = package_item(gw_port, recall_project, "review-set", "hit",
+                             "reviewer-9", read_limit=8 * 1024 * 1024)
+    check("after the restart the pinned version 1 bytes download correctly",
+          final_hit.complete and
+          final_hit.body == render(VARIANTS[0], 12_345, 700_000) and
+          final_hit.header("x-product-version") == "1")
+    final_clean = package_item(gw_port, recall_project, "review-set", "clean",
+                               "reviewer-9", read_limit=8 * 1024 * 1024)
+    check("the unaffected pinned item is still byte-exact after the restart",
+          final_clean.complete and
+          final_clean.body == render(VARIANTS[0], 0, 300_000))
+    completed = package_json(gw_port,
+                             f"/projects/{recall_project}/packages/review-set")
+    check("finishing every item completes the package",
+          completed["state"] == "completed", completed["state"])
+    # Ordinary preview traffic is untouched by any of the package machinery.
+    preview = gw_get(gw_port, a_rid, {"Range": "bytes=0-199"})
+    check("internal material preview still works alongside packages",
+          preview.status == 206 and
+          preview.body == render(VARIANTS[0], 0, 200))
     return gateway, gw_port
 
 
