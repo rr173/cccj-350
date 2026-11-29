@@ -95,6 +95,21 @@ CREATE TABLE IF NOT EXISTS jobs (
 CREATE INDEX IF NOT EXISTS idx_jobs_volume ON jobs(project, name, status);
 CREATE UNIQUE INDEX IF NOT EXISTS idx_jobs_one_active
     ON jobs(project, name) WHERE status IN ('queued', 'running');
+-- Project-level delivery recall rules.  A rule is an indefinite withhold
+-- order for one strong-ETag byte range of one material; revoking it sets
+-- revoked_at instead of deleting the row, so the audit trail survives.
+CREATE TABLE IF NOT EXISTS recall_rules (
+    id         TEXT PRIMARY KEY,
+    project    TEXT NOT NULL,
+    rid        TEXT NOT NULL,
+    etag       TEXT NOT NULL,
+    start      INTEGER NOT NULL,
+    length     INTEGER NOT NULL,
+    created_at REAL NOT NULL,
+    revoked_at REAL
+);
+CREATE INDEX IF NOT EXISTS idx_recall_project
+    ON recall_rules(project, revoked_at);
 """
 
 _JOB_COLS = ("id, project, name, base_version, request_key, fingerprint, "
@@ -287,6 +302,65 @@ class Item:
         return [self.rid, self.etag, self.start, self.length]
 
 
+@dataclass(frozen=True)
+class RecallRule:
+    """An indefinite delivery-withhold order for one material byte range.
+
+    A rule hits exactly the data of the same project, same material id, same
+    strong ETag whose byte range shares at least one byte with the rule:
+    half-open intervals ``[start, start + length)`` must genuinely overlap,
+    so end-to-end adjacency (one ending where the other begins) does not hit.
+    """
+
+    id: str
+    project: str
+    rid: str
+    etag: str
+    start: int
+    length: int
+    created_at: float
+    revoked_at: float | None
+
+    @property
+    def end(self) -> int:  # exclusive
+        return self.start + self.length
+
+    @property
+    def active(self) -> bool:
+        return self.revoked_at is None
+
+    def matches_item(self, project: str, item: Item) -> bool:
+        return (project == self.project and item.rid == self.rid
+                and item.etag == self.etag
+                and item.start < self.end and self.start < item.end)
+
+    def as_dict(self) -> dict:
+        return {
+            "rule_id": self.id,
+            "project": self.project,
+            "rid": self.rid,
+            "etag": self.etag,
+            "start": self.start,
+            "length": self.length,
+            "end": self.end,
+            "active": self.active,
+            "created_at": self.created_at,
+            "revoked_at": self.revoked_at,
+        }
+
+
+def parse_recall_payload(payload: object) -> Item:
+    """Validate the body of a recall registration into a single Item."""
+    if not isinstance(payload, dict):
+        raise GatewayError(400, "request body must be a JSON object")
+    rid = safe_rid(_str_field(payload, ("rid", "material_id"), "rid"))
+    etag = canonical_etag(
+        _str_field(payload, ("etag", "expected_etag"), "etag"))
+    start = _int_field(payload, ("start", "offset"), "start", 0)
+    length = _int_field(payload, ("length", "size"), "length", 1)
+    return Item(rid, etag, start, length)
+
+
 def parse_items(payload: object) -> tuple[Item, ...]:
     if not isinstance(payload, list) or not payload:
         raise GatewayError(400, "items must be a non-empty list")
@@ -370,6 +444,7 @@ class VolumeInfo:
     published: Product | None
     active_job: str | None
     next_version: int
+    recall_rule_ids: tuple[str, ...] = ()
 
     def as_dict(self) -> dict:
         return {
@@ -381,6 +456,8 @@ class VolumeInfo:
             },
             "active_job": self.active_job,
             "next_version": self.next_version,
+            "recall_rule_ids": list(self.recall_rule_ids),
+            "delivery_blocked": bool(self.recall_rule_ids),
         }
 
 
@@ -391,11 +468,17 @@ class Download:
     The lease is what makes a download atomic with publication: the selected
     version stays on disk until :meth:`release`, so a concurrent replacement
     cannot unlink bytes still being streamed.
+
+    ``project`` and ``items`` describe the provenance of the pinned bytes and
+    let the response guard re-evaluate recall rules between body chunks, so a
+    rule registered after the response started can still interrupt it.
     """
 
     store: "VolumeStore"
     product: Product
     fh: BinaryIO
+    project: str
+    items: tuple[Item, ...]
     _released: bool = False
 
     def close(self) -> None:
@@ -435,7 +518,17 @@ class VolumeStore:
         self._conn.execute("PRAGMA synchronous=FULL")
         self._conn.execute("PRAGMA busy_timeout=10000")
         self._conn.executescript(SCHEMA)
+        self._migrate_schema()
         self._leases: dict[int, int] = {}
+        # In-memory mirror of active recall rules, consulted between body
+        # chunks of an in-flight download.  Rule registration must take
+        # effect even against a stalled client, so this check never blocks on
+        # socket I/O; the SQLite rows remain the durable source of truth.
+        self._recall_index: list[RecallRule] = [
+            self._rule_from_row(row) for row in self._conn.execute(
+                "SELECT id, project, rid, etag, start, length, created_at, "
+                "revoked_at FROM recall_rules WHERE revoked_at IS NULL"
+            ).fetchall()]
         self.publish_pause = PublishPause()
         self.production_pause = ProductionPause()
         self._queue: queue.Queue[str | None] = queue.Queue()
@@ -453,6 +546,33 @@ class VolumeStore:
             self._queue.put(job_id)
 
     # ------------------------------------------------------------------ plumbing
+    def _migrate_schema(self) -> None:
+        """Upgrade databases written by older gateway builds.
+
+        ``products.job_id`` links a published product back to the job whose
+        manifest (material id, strong ETag, byte range) it was built from, so
+        recall rules can constrain volumes produced before the upgrade.  It is
+        backfilled from the jobs table; every product row in this schema was
+        created by exactly one job whose staging file was renamed into place.
+        """
+        cols = {row[1] for row in self._conn.execute(
+            "PRAGMA table_info(products)").fetchall()}
+        if "job_id" not in cols:
+            self._conn.execute(
+                "ALTER TABLE products ADD COLUMN job_id TEXT")
+            self._conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_products_job "
+                "ON products(job_id)")
+        # Backfill any product still missing its producing job.  This runs on
+        # every open, so databases created before the feature and rows missed
+        # by an earlier upgrade both converge; the predicate makes it a no-op
+        # once every product is linked.
+        self._conn.execute(
+            "UPDATE products SET job_id=("
+            "SELECT j.id FROM jobs j WHERE j.project=products.project "
+            "AND j.name=products.name AND j.result_version=products.version"
+            ") WHERE job_id IS NULL")
+
     def _begin(self) -> None:
         self._conn.execute("BEGIN IMMEDIATE")
 
@@ -464,6 +584,10 @@ class VolumeStore:
             self._conn.execute("ROLLBACK")
         except sqlite3.Error:
             pass
+
+    @staticmethod
+    def _rule_from_row(row: tuple) -> RecallRule:
+        return RecallRule(*row)
 
     def _product_path(self, job_id: str) -> str:
         return os.path.join(self.product_dir, f"{job_id}.bin")
@@ -529,6 +653,149 @@ class VolumeStore:
     def _quota_locked(self, project: str) -> int:
         return self._ensure_project_locked(project)
 
+    # ------------------------------------------------------------------ recall
+    def _active_rules_locked(self, project: str) -> list[RecallRule]:
+        return [r for r in self._recall_index if r.project == project]
+
+    def _hits_locked(self, project: str,
+                     items: tuple[Item, ...]) -> list[RecallRule]:
+        """Active rules that hit any item: same project/material/ETag and a
+        genuinely shared byte (half-open intervals; adjacency never hits)."""
+        hits: list[RecallRule] = []
+        for rule in self._active_rules_locked(project):
+            if any(rule.matches_item(project, item) for item in items):
+                hits.append(rule)
+        return hits
+
+    @staticmethod
+    def _rule_ids(rules: list[RecallRule]) -> tuple[str, ...]:
+        return tuple(rule.id for rule in rules)
+
+    def _recall_error_locked(self, project: str, items: tuple[Item, ...],
+                             what: str) -> GatewayError:
+        hits = self._hits_locked(project, items)
+        ids = ", ".join(self._rule_ids(hits))
+        return GatewayError(
+            409,
+            f"{what} withheld by delivery recall rule(s): {ids}",
+            extra_headers={"X-Recall-Rules": " ".join(self._rule_ids(hits))})
+
+    def register_recall(self, project: str, payload: object) -> RecallRule:
+        """Register an indefinite withhold rule and cancel every active job
+        whose manifest it hits, even if its bytes are fully produced but not
+        yet published.  Reservations and staging files are released."""
+        project = safe_label(project, "project")
+        item = parse_recall_payload(payload)
+        rule_id = "rr-" + uuid.uuid4().hex
+        now = time.time()
+        cancelled: list[Job] = []
+        with self._lock:
+            self._begin()
+            try:
+                self._ensure_project_locked(project)
+                self._conn.execute(
+                    "INSERT INTO recall_rules(id, project, rid, etag, start, "
+                    "length, created_at, revoked_at) VALUES(?,?,?,?,?,?,?,NULL)",
+                    (rule_id, project, item.rid, item.etag, item.start,
+                     item.length, now))
+                rule = RecallRule(rule_id, project, item.rid, item.etag,
+                                  item.start, item.length, now, None)
+                # All unfinished jobs of the project are re-checked: a hit
+                # forces the recall terminal state and frees the reservation.
+                active_jobs = [self._job_from_row(row) for row in
+                               self._conn.execute(
+                                   f"SELECT {_JOB_COLS} FROM jobs "
+                                   "WHERE project=? AND status IN "
+                                   "('queued','running')",
+                                   (project,)).fetchall()]
+                for job in active_jobs:
+                    if any(rule.matches_item(project, it) for it in job.items):
+                        self._conn.execute(
+                            "UPDATE jobs SET status='recalled', "
+                            "error=?, updated_at=? WHERE id=?",
+                            (f"recalled by rule {rule_id}", now, job.id))
+                        cancelled.append(self._get_job_locked(job.id))
+                self._commit()
+            except BaseException:
+                self._rollback()
+                raise
+            self._recall_index.append(rule)
+            # Staging cleanup happens only after the durable commit.  The rule
+            # is already effective: any worker still holding these files will
+            # observe the terminal status at its next checkpoint and stop
+            # fetching.
+            for job in cancelled:
+                self._remove_job_files_locked(job)
+        return rule
+
+    def list_recall_rules(self, project: str,
+                          include_revoked: bool = True) -> list[RecallRule]:
+        project = safe_label(project, "project")
+        with self._lock:
+            if include_revoked:
+                rows = self._conn.execute(
+                    "SELECT id, project, rid, etag, start, length, "
+                    "created_at, revoked_at FROM recall_rules WHERE project=? "
+                    "ORDER BY created_at, id", (project,)).fetchall()
+            else:
+                rows = self._conn.execute(
+                    "SELECT id, project, rid, etag, start, length, "
+                    "created_at, revoked_at FROM recall_rules WHERE project=? "
+                    "AND revoked_at IS NULL ORDER BY created_at, id",
+                    (project,)).fetchall()
+            return [self._rule_from_row(row) for row in rows]
+
+    def revoke_recall(self, project: str, rule_id: str) -> RecallRule:
+        """Lift one rule.  Independent rules on the same bytes each need
+        their own revocation; a rule already revoked is a 404."""
+        project = safe_label(project, "project")
+        if not isinstance(rule_id, str) or not rule_id or len(rule_id) > 64:
+            raise GatewayError(400, "invalid rule id")
+        now = time.time()
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT id, project, rid, etag, start, length, created_at, "
+                "revoked_at FROM recall_rules WHERE id=? AND project=?",
+                (rule_id, project)).fetchone()
+            if row is None:
+                raise GatewayError(404, f"unknown recall rule {rule_id!r}")
+            rule = self._rule_from_row(row)
+            if not rule.active:
+                raise GatewayError(
+                    404, f"recall rule {rule_id!r} was already revoked")
+            self._conn.execute(
+                "UPDATE recall_rules SET revoked_at=? WHERE id=?",
+                (now, rule_id))
+            rule = RecallRule(rule.id, rule.project, rule.rid, rule.etag,
+                              rule.start, rule.length, rule.created_at, now)
+            self._recall_index = [
+                r for r in self._recall_index if r.id != rule_id]
+            return rule
+
+    def transfer_hits_recall(self, project: str,
+                             items: tuple[Item, ...]) -> tuple[str, ...]:
+        """Rule ids that currently hit a streaming download's manifest.
+
+        Used between body chunks.  A rule registered after the response
+        started stops the next chunk; revoking a rule never revives a
+        response that recall already interrupted.
+        """
+        with self._lock:
+            return self._rule_ids(self._hits_locked(project, items))
+
+    def _product_items_locked(self, product: Product) -> tuple[Item, ...]:
+        """Manifest of the job that produced a published product.
+
+        Backfilled ``job_id`` links volumes made before this feature to their
+        original job rows, so restart on an old database still enforces rules.
+        """
+        row = self._conn.execute(
+            "SELECT j.items FROM products p JOIN jobs j ON j.id=p.job_id "
+            "WHERE p.id=?", (product.id,)).fetchone()
+        if row is None:
+            return ()
+        return tuple(Item(*entry) for entry in json.loads(row[0]))
+
     # ------------------------------------------------------------------ recovery
     def _recover(self) -> list[str]:
         """Reconcile the database with what is actually durable on disk.
@@ -585,6 +852,19 @@ class VolumeStore:
                 except OSError:
                     ok = False
                 if ok:
+                    # Recall rules are durable and keep applying across a
+                    # restart: an unfinished job whose manifest now hits a
+                    # rule ends in the recall terminal state instead of
+                    # resuming.  Neither its staging nor its fully produced
+                    # but unpublished final file is kept, so the cleanup below
+                    # releases every reserved byte.
+                    if self._hits_locked(job.project, job.items):
+                        self._conn.execute(
+                            "UPDATE jobs SET status='recalled', "
+                            "error='recalled after restart', "
+                            "updated_at=? WHERE id=?", (time.time(), job.id))
+                        keep_products.discard(final)
+                        continue
                     keep_staging.add(staging)
                     self._conn.execute(
                         "UPDATE jobs SET status='queued', error=NULL, "
@@ -661,8 +941,13 @@ class VolumeStore:
             raise GatewayError(
                 404, f"unknown volume {name!r} in project {project!r}")
         active = self._active_job_locked(project, name)
-        return VolumeInfo(project, name, self._published_locked(project, name),
-                          active.id if active else None, int(row[0]))
+        published = self._published_locked(project, name)
+        rule_ids: tuple[str, ...] = ()
+        if published is not None:
+            items = self._product_items_locked(published)
+            rule_ids = self._rule_ids(self._hits_locked(project, items))
+        return VolumeInfo(project, name, published,
+                          active.id if active else None, int(row[0]), rule_ids)
 
     def volume_info(self, project: str, name: str) -> VolumeInfo:
         project = safe_label(project, "project")
@@ -705,6 +990,11 @@ class VolumeStore:
             if self._active_job_locked(project, name) is not None:
                 raise GatewayError(
                     409, f"volume {name!r} already has an unfinished job")
+            if self._hits_locked(project, items):
+                # A manifest containing a withheld byte range may never be
+                # accepted; idempotent replays were returned above.
+                raise self._recall_error_locked(
+                    project, items, "production request")
             quota = self._quota_locked(project)
             occupied = self._occupied_locked(project, exclude=name)
             published = self._published_locked(project, name)
@@ -732,6 +1022,9 @@ class VolumeStore:
                 if self._active_job_locked(project, name) is not None:
                     raise GatewayError(
                         409, f"volume {name!r} already has an unfinished job")
+                if self._hits_locked(project, items):
+                    raise self._recall_error_locked(
+                        project, items, "production request")
                 quota = self._quota_locked(project)
                 occupied = self._occupied_locked(project, exclude=name)
                 published = self._published_locked(project, name)
@@ -1029,9 +1322,10 @@ class VolumeStore:
                 now = time.time()
                 cursor = self._conn.execute(
                     "INSERT INTO products(project, name, version, path, "
-                    "length, state, created_at) VALUES(?,?,?,?,?,?,?)",
+                    "length, state, created_at, job_id) "
+                    "VALUES(?,?,?,?,?,?,?,?)",
                     (job.project, job.name, version, final, job.total_bytes,
-                     "published", now))
+                     "published", now, job.id))
                 new_pid = int(cursor.lastrowid)
                 self._conn.execute(
                     "UPDATE volumes SET published_product_id=?, "
@@ -1095,6 +1389,11 @@ class VolumeStore:
 
         The pin is atomic with publication: a version selected here is
         guaranteed to remain on disk until :meth:`release` is called.
+
+        A published version whose manifest currently hits an active recall
+        rule is withheld before any lease or file handle is taken; the error
+        names every hitting rule, including independent rules on the same
+        bytes that must each be revoked separately.
         """
         project = safe_label(project, "project")
         name = safe_label(name, "volume")
@@ -1103,12 +1402,17 @@ class VolumeStore:
             if product is None:
                 raise GatewayError(
                     404, f"volume {name!r} has no published product")
+            items = self._product_items_locked(product)
+            if self._hits_locked(project, items):
+                raise self._recall_error_locked(
+                    project, items,
+                    f"volume {name!r} version {product.version}")
             if not os.path.isfile(product.path):
                 raise GatewayError(
                     500, f"published product for volume {name!r} is missing")
             fh = open(product.path, "rb")
             self._leases[product.id] = self._leases.get(product.id, 0) + 1
-        return Download(self, product, fh)
+        return Download(self, product, fh, project, items)
 
     def release(self, product_id: int) -> None:
         with self._lock:

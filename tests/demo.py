@@ -603,6 +603,10 @@ def run_scenarios(up_port: int, gw_port: int, runtime: str,
     gateway2, gw_port2 = run_volume_scenarios(
         up_port, gw_port2, runtime, gateway2)
 
+    section("project-level delivery recall: register, replace, revoke")
+    gateway2, gw_port2 = run_recall_scenarios(
+        up_port, gw_port2, runtime, gateway2)
+
     # The restarted gateway is the live process the caller must clean up.
     return gateway2, gw_port2
 
@@ -869,6 +873,165 @@ def run_volume_scenarios(up_port: int, gw_port: int, runtime: str,
             p = os.path.join(root, f)
             print(f"  {os.path.relpath(p, ROOT)} "
                   f"({os.path.getsize(p)} bytes)")
+    return gateway, gw_port
+
+
+# ------------------------------------------------------------------- recall
+def run_recall_scenarios(up_port: int, gw_port: int, runtime: str,
+                         gateway) -> tuple:
+    """Show what a client can actually download across the recall lifecycle."""
+    import socket
+
+    project = "recall-demo"
+    volume = "cut"
+    rid = "rec-recall"
+    length = 4 * 1024 * 1024
+    meta = up_post(up_port, f"/control/resources/{rid}",
+                   {"variant": VARIANTS[0], "length": length})
+    etag = meta["etag"]
+    print(f"  source {rid} etag={etag} length={length}")
+
+    section("publish a volume, then download its exact bytes")
+    v1_items = [{"rid": rid, "etag": etag, "start": 0, "length": 400_000}]
+    status, job = submit_volume(gw_port, project, volume, {
+        "base_version": None, "request_key": "recall-1",
+        "items": v1_items})
+    check("production accepted (202)", status == 202, str(status))
+    check("job published",
+          wait_volume_job(gw_port, project, job["job_id"])["state"] == "done")
+    d = download_volume(gw_port, project, volume)
+    expected_v1 = render(VARIANTS[0], 0, 400_000)
+    check("before recall: complete 200 with the full product",
+          d.status == 200 and d.complete and d.body == expected_v1)
+
+    section("register a recall rule over a slice inside the product")
+    r = gw_post_json(gw_port, f"/projects/{project}/recall-rules",
+                     {"rid": rid, "etag": etag,
+                      "start": 100_000, "length": 100})
+    check("rule registration returns 201 and an independent rule id",
+          r.status == 201 and json.loads(r.body)["rule_id"].startswith("rr-"),
+          str(r.status))
+    rule = json.loads(r.body)
+    rule_id = rule["rule_id"]
+    blocked = download_volume(gw_port, project, volume)
+    check("the whole volume download is now withheld (409)",
+          blocked.status == 409, str(blocked.status))
+    check("the response names the hitting rule id",
+          blocked.header("x-recall-rules") == rule_id,
+          str(blocked.header("x-recall-rules")))
+    info = gw_get_json(gw_port, f"/projects/{project}/volumes")
+    cut = next(v for v in info["volumes"] if v["volume"] == volume)
+    check("volume status reports the rule and stays blocked",
+          cut["recall_rule_ids"] == [rule_id] and cut["delivery_blocked"],
+          json.dumps(cut))
+    check("current version and retention occupancy are preserved",
+          cut["published"]["version"] == 1 and
+          info["occupied_bytes"] == 400_000, json.dumps(info))
+    preview = gw_get(gw_port, rid, {"Range": "bytes=0-99"})
+    check("internal material preview (/audio) still serves bytes",
+          preview.status == 206 and preview.body == render(VARIANTS[0], 0, 100))
+    bad = gw_post_json(
+        gw_port, f"/projects/{project}/volumes/other/productions",
+        {"base_version": None, "request_key": "recall-bad",
+         "items": [{"rid": rid, "etag": etag, "start": 100_050,
+                    "length": 1000}]})
+    check("a new request whose manifest hits the rule is not accepted",
+          bad.status == 409 and rule_id in json.loads(bad.body)["error"],
+          str(bad.status))
+
+    section("a clean replacement based on the current version is accepted")
+    clean_start, clean_len = 800_000, 1_500_000
+    status, job2 = submit_volume(gw_port, project, volume, {
+        "base_version": 1, "request_key": "recall-2",
+        "items": [{"rid": rid, "etag": etag, "start": clean_start,
+                   "length": clean_len}]})
+    check("clean replacement accepted (202)", status == 202, str(status))
+    check("clean replacement published as version 2",
+          wait_volume_job(gw_port, project, job2["job_id"])
+          ["product_version"] == 2)
+    d2 = download_volume(gw_port, project, volume)
+    check("new downloads get the clean version 2 bytes",
+          d2.status == 200 and d2.complete and
+          d2.body == render(VARIANTS[0], clean_start, clean_len))
+
+    section("a rule registered mid-download interrupts the live response")
+    sock = socket.create_connection(("127.0.0.1", gw_port), timeout=20)
+    try:
+        sock.sendall(
+            (f"GET /projects/{project}/volumes/{volume}/download "
+             "HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
+            .encode())
+        received = b""
+        while b"\r\n\r\n" not in received:
+            received += sock.recv(4096)
+        head, _, body = received.partition(b"\r\n\r\n")
+        check("the in-flight response started as a normal 200",
+              b"200 OK" in head)
+        # Only drain a small prefix so the 1.5 MiB transfer is still in
+        # flight when the rule lands (loopback is fast, so keep it modest).
+        while len(body) < 40_000:
+            chunk = sock.recv(65536)
+            assert chunk, "socket ended before the reading prefix"
+            body += chunk
+        r2 = gw_post_json(gw_port, f"/projects/{project}/recall-rules",
+                          {"rid": rid, "etag": etag,
+                           "start": clean_start, "length": 64})
+        live_rule = json.loads(r2.body)["rule_id"]
+        declared = next(int(line.split(b":")[1]) for line in head.split(b"\r\n")
+                        if line.lower().startswith(b"content-length:"))
+        while True:
+            chunk = sock.recv(1 << 20)
+            if not chunk:
+                break
+            body += chunk
+        check("no new body chunks after registration: transfer is incomplete",
+              len(body) < declared, f"{len(body)} < {declared}")
+        # Revoking must not resume the already-interrupted response.
+        httptest.delete("127.0.0.1", gw_port,
+                        f"/projects/{project}/recall-rules/{live_rule}")
+        check("revival after revoke does not send more bytes on the old socket",
+              sock.recv(65536) == b"")
+    finally:
+        sock.close()
+    fresh = download_volume(gw_port, project, volume)
+    check("a fresh download after revocation completes fully",
+          fresh.status == 200 and fresh.complete and
+          len(fresh.body) == clean_len and
+          fresh.body == render(VARIANTS[0], clean_start, clean_len))
+
+    section("rules are listed, and independent rules revoke separately")
+    r_a = gw_post_json(gw_port, f"/projects/{project}/recall-rules",
+                       {"rid": rid, "etag": etag, "start": 0, "length": 10})
+    r_b = gw_post_json(gw_port, f"/projects/{project}/recall-rules",
+                       {"rid": rid, "etag": etag, "start": 20, "length": 10})
+    ids = {json.loads(r_a.body)["rule_id"], json.loads(r_b.body)["rule_id"]}
+    listed = gw_get_json(
+        gw_port, f"/projects/{project}/recall-rules?include_revoked=true")
+    check("listing returns every rule with independent ids",
+          {x["rule_id"] for x in listed["rules"]} >= ids and
+          all(x["active"] for x in listed["rules"] if x["rule_id"] in ids))
+    httptest.delete("127.0.0.1", gw_port,
+                    f"/projects/{project}/recall-rules/"
+                    f"{json.loads(r_a.body)['rule_id']}")
+    active_ids = {x["rule_id"] for x in gw_get_json(
+        gw_port,
+        f"/projects/{project}/recall-rules?include_revoked=false")["rules"]}
+    check("after one revoke the other independent rule stays active",
+          json.loads(r_b.body)["rule_id"] in active_ids and
+          json.loads(r_a.body)["rule_id"] not in active_ids,
+          str(sorted(active_ids)))
+    # Lift every remaining rule so the demo ends in a downloadable state.
+    for x in gw_get_json(
+            gw_port,
+            f"/projects/{project}/recall-rules?include_revoked=false")["rules"]:
+        httptest.delete("127.0.0.1", gw_port,
+                        f"/projects/{project}/recall-rules/{x['rule_id']}")
+    httptest.delete("127.0.0.1", gw_port,
+                    f"/projects/{project}/recall-rules/{rule_id}")
+    final_dl = download_volume(gw_port, project, volume)
+    check("with all rules revoked the current version downloads cleanly",
+          final_dl.status == 200 and final_dl.complete and
+          final_dl.body == render(VARIANTS[0], clean_start, clean_len))
     return gateway, gw_port
 
 

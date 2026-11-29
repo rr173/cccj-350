@@ -17,11 +17,28 @@ from .volumes import Download, VolumeStore
 CHUNK = 64 * 1024
 
 
-def _stream_file(fh):
-    """Yield an open binary file in bounded chunks."""
+def _stream_recall_guarded(lease: Download):
+    """Stream a pinned product while enforcing live delivery recall.
+
+    Recall rules are re-evaluated before every body chunk: once registration
+    returns successfully, a hit prevents any new body chunk from being handed
+    to the HTTP layer, and the generator simply stops with the declared
+    Content-Length unmet, so the client observes an incomplete transfer.  This
+    check is an in-memory read, so a slow client cannot delay rule activation;
+    revoking a rule later cannot restart a response that recall stopped.
+    """
+    store = lease.store
+    project = lease.project
+    items = lease.items
     while True:
-        chunk = fh.read(CHUNK)
+        if store.transfer_hits_recall(project, items):
+            return
+        chunk = lease.fh.read(CHUNK)
         if not chunk:
+            return
+        # Re-check after reading: a rule registered while this chunk was being
+        # read still takes effect before the next one is yielded.
+        if store.transfer_hits_recall(project, items):
             return
         yield chunk
 
@@ -34,11 +51,12 @@ class VolumeDownloadResponse(StreamingResponse):
     ``__call__`` and releases the lease in a real ``finally``.  The same
     pinned file object is used for the whole response, so a concurrent
     replacement can neither change the chosen version nor unlink its bytes.
+    Recall rules are enforced between chunks by the guarded generator.
     """
 
     def __init__(self, lease: Download, headers: dict[str, str]) -> None:
         self._lease = lease
-        super().__init__(_stream_file(lease.fh), status_code=200,
+        super().__init__(_stream_recall_guarded(lease), status_code=200,
                          headers=headers,
                          media_type="application/octet-stream")
 
@@ -189,6 +207,31 @@ def _register_volume_routes(app: FastAPI, store: VolumeStore) -> None:
     async def cancel_job(project: str, job_id: str):
         job = await run_in_threadpool(store.cancel, project, job_id)
         return job.as_dict()
+
+    # --------------------------------------------------------- delivery recall
+    @app.post("/projects/{project}/recall-rules", status_code=201)
+    async def register_recall(project: str, request: Request):
+        try:
+            payload = await request.json()
+        except Exception:
+            raise GatewayError(400, "request body must be JSON")
+        rule = await run_in_threadpool(
+            store.register_recall, project, payload)
+        return JSONResponse(rule.as_dict(), status_code=201)
+
+    @app.get("/projects/{project}/recall-rules")
+    async def list_recall_rules(project: str, include_revoked: str = "true"):
+        # Query params arrive as strings; accept the usual boolean spellings.
+        active_only = str(include_revoked).lower() in ("0", "false", "no")
+        rules = await run_in_threadpool(
+            store.list_recall_rules, project, not active_only)
+        return {"project": project,
+                "rules": [rule.as_dict() for rule in rules]}
+
+    @app.delete("/projects/{project}/recall-rules/{rule_id}")
+    async def revoke_recall(project: str, rule_id: str):
+        rule = await run_in_threadpool(store.revoke_recall, project, rule_id)
+        return rule.as_dict()
 
     @app.api_route("/projects/{project}/volumes/{name}/download",
                    methods=["GET", "HEAD"])

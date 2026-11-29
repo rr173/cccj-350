@@ -15,5 +15,9 @@ echo "== volume tests =="
 python3 tests/test_volumes.py
 
 echo
+echo "== delivery recall tests =="
+python3 tests/test_recall.py
+
+echo
 echo "== end-to-end demo =="
 python3 tests/demo.py
